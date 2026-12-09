@@ -1,0 +1,82 @@
+// 本文件负责启动消息网关及管理 WebSocket 和 UDP 服务的生命周期。
+package gateway
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+
+	"gateway-szld/internal/logutil"
+	"gateway-szld/internal/message/binding"
+	"gateway-szld/internal/message/udp"
+	"gateway-szld/internal/message/websocket"
+	"gateway-szld/internal/redisclient"
+
+	"github.com/panjf2000/gnet/v2"
+)
+
+// Run 监听 WebSocket 和 UDP，退出前等待终端绑定清理完成。
+func Run(ctx context.Context, wsAddr, udpAddr string, redis *redisclient.RedisUtil, logger *slog.Logger) error {
+	return serve(ctx, wsAddr, udpAddr, redis, logger)
+}
+
+// serve 持有 UDP 监听器，协调两种协议的启动和退出。
+func serve(ctx context.Context, wsAddr, udpAddr string, redis *redisclient.RedisUtil, logger *slog.Logger) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	logs := logutil.NewLimiter(logger)
+	bindings := binding.NewStore(redis, logs)
+	wsServer := websocket.NewServer(bindings, logs)
+	udpServer := udp.NewServer(bindings, wsServer.DeliverText, logs)
+	wsEngine := &engineLifecycle{EventHandler: wsServer, ready: make(chan struct{})}
+	udpEngine := &engineLifecycle{EventHandler: udpServer, ready: make(chan struct{})}
+
+	// 新建带有一个缓冲容量的通道存放error，并启动协程
+	wsDone := make(chan error, 1)
+	udpDone := make(chan error, 1)
+	gnetLog := gnet.WithLogger(gnetLogger{logger.With("component", "gnet")})
+	go func() {
+		wsDone <- gnet.Run(wsEngine, "tcp4://"+wsAddr, gnet.WithNumEventLoop(10), gnet.WithTicker(true), gnetLog)
+	}()
+	go func() {
+		udpListenAddr := "udp4://" + udpAddr //监听ipv4网卡上的udp接口
+		udpDone <- gnet.Run(udpEngine, udpListenAddr, gnet.WithNumEventLoop(1), gnet.WithReadBufferCap(64<<10), gnetLog)
+	}()
+
+	// 定义2个协程并发处理udp报文
+	var udpWorkers sync.WaitGroup
+	for range 2 {
+		udpWorkers.Go(func() { udpServer.ReadPackets(ctx) })
+	}
+
+	wsReady, udpReady := wsEngine.ready, udpEngine.ready
+	var err error
+	for wsDone != nil && udpDone != nil && ctx.Err() == nil {
+		// 只有两个地址都已绑定才输出网关就绪日志。
+		select {
+		case <-wsReady:
+			wsReady = nil
+			if udpReady == nil {
+				logger.Info("server.started", "websocket", wsAddr, "udp", udpAddr)
+			}
+		case <-udpReady:
+			udpReady = nil
+			if wsReady == nil {
+				logger.Info("server.started", "websocket", wsAddr, "udp", udpAddr)
+			}
+		case err = <-wsDone:
+			wsDone = nil
+		case err = <-udpDone:
+			udpDone = nil
+		case <-ctx.Done():
+		}
+	}
+
+	cancel()
+	err = errors.Join(err, udpEngine.stopEngine(udpDone), wsEngine.stopWebSocket(wsDone))
+	udpWorkers.Wait()
+	wsServer.Wait()
+	return err
+}
