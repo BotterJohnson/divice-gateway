@@ -33,7 +33,12 @@ func main() {
 // run 读取项目配置，验证 Redis 连接并释放客户端。
 // Redis 就绪后开始监听 WebSocket 和 UDP，收到退出信号时关闭服务。
 func run() error {
-	cfg, err := redisclient.LoadRedisConfig(filepath.Join("internal", ".env"))
+	envFile := filepath.Join("internal", ".env")
+	gatewayCfg, err := gateway.LoadConfig(envFile)
+	if err != nil {
+		return err
+	}
+	cfg, err := redisclient.LoadRedisConfig(envFile)
 	if err != nil {
 		return err
 	}
@@ -51,7 +56,7 @@ func run() error {
 
 	logger := slog.Default()
 	logger.Info("Redis 连接成功", "addr", cfg.Addr, "db", cfg.DB)
-	return gateway.Run(ctx, "0.0.0.0:9999", "0.0.0.0:19999", client, logger)
+	return gateway.Run(ctx, "0.0.0.0:9999", "0.0.0.0:19999", gatewayCfg, client, logger)
 }
 
 // 本文件配置应用日志，并将 Redis 驱动的日志接入统一输出。
