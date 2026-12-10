@@ -17,12 +17,15 @@ import (
 )
 
 // Run 监听 WebSocket 和 UDP，退出前等待终端绑定清理完成。
-func Run(ctx context.Context, wsAddr, udpAddr string, redis *redisclient.RedisUtil, logger *slog.Logger) error {
-	return serve(ctx, wsAddr, udpAddr, redis, logger)
+func Run(ctx context.Context, wsAddr, udpAddr string, cfg Config, redis *redisclient.RedisUtil, logger *slog.Logger) error {
+	if cfg.UDPWorkers < 1 {
+		return errors.New("UDPWorkers 必须是正整数")
+	}
+	return serve(ctx, wsAddr, udpAddr, cfg, redis, logger)
 }
 
 // serve 持有 UDP 监听器，协调两种协议的启动和退出。
-func serve(ctx context.Context, wsAddr, udpAddr string, redis *redisclient.RedisUtil, logger *slog.Logger) error {
+func serve(ctx context.Context, wsAddr, udpAddr string, cfg Config, redis *redisclient.RedisUtil, logger *slog.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -45,9 +48,9 @@ func serve(ctx context.Context, wsAddr, udpAddr string, redis *redisclient.Redis
 		udpDone <- gnet.Run(udpEngine, udpListenAddr, gnet.WithNumEventLoop(1), gnet.WithReadBufferCap(64<<10), gnetLog)
 	}()
 
-	// 定义2个协程并发处理udp报文
 	var udpWorkers sync.WaitGroup
-	for range 2 {
+	// 启动 cfg.UDPWorkers 个协程来调度分配
+	for range cfg.UDPWorkers {
 		udpWorkers.Go(func() { udpServer.ReadPackets(ctx) })
 	}
 
@@ -59,12 +62,12 @@ func serve(ctx context.Context, wsAddr, udpAddr string, redis *redisclient.Redis
 		case <-wsReady:
 			wsReady = nil
 			if udpReady == nil {
-				logger.Info("server.started", "websocket", wsAddr, "udp", udpAddr)
+				logger.Info("server.started", "websocket", wsAddr, "udp", udpAddr, "udp_workers", cfg.UDPWorkers)
 			}
 		case <-udpReady:
 			udpReady = nil
 			if wsReady == nil {
-				logger.Info("server.started", "websocket", wsAddr, "udp", udpAddr)
+				logger.Info("server.started", "websocket", wsAddr, "udp", udpAddr, "udp_workers", cfg.UDPWorkers)
 			}
 		case err = <-wsDone:
 			wsDone = nil

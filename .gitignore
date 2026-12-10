@@ -1,0 +1,12 @@
+# 忽略本地开发配置和 Go 构建产物。
+/.idea/
+.env
+.env.local
+/.vscode/
+
+/bin/
+/dist/
+/gateway
+*.exe
+*.test
+/coverage.out
