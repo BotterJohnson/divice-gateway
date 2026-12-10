@@ -9,4 +9,5 @@
 /gateway
 *.exe
 *.test
+*.log
 /coverage.out

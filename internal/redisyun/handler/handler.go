@@ -1,0 +1,532 @@
+// 本文件实现 redisyun 核心报文分派与业务处理，对齐 redisreal.php 中 Monitor 的行为。
+package handler
+
+import (
+	"context"
+	"encoding/hex"
+	"log/slog"
+	"net"
+	"time"
+
+	"gateway-szld/internal/logutil"
+	"gateway-szld/internal/redisyun/callback"
+	"gateway-szld/internal/redisyun/metrics"
+	"gateway-szld/internal/redisyun/protocol"
+	"gateway-szld/internal/redisyun/store"
+)
+
+// 固定回调沿用 PHP 的路由：登录、床心跳和模式报 CBD，普通心跳、床垫心跳、09C1 和升级查询报两个平台。
+const (
+	urlCBDLogon       = "http://cbd.cbdjj.com/api/device/notify/type/logon"
+	urlCBDStop        = "http://cbd.cbdjj.com/api/device/notify/type/stop"
+	urlGZHStop        = "http://gzh.cbdjj.com/api/device/notify/type/stop"
+	urlCBDBeat        = "http://cbd.cbdjj.com/api/device/notify/type/beat"
+	urlGZHBeat        = "http://gzh.cbdjj.com/api/device/notify/type/beat"
+	urlCBDBeatMatt    = "http://cbd.cbdjj.com/api/device/notify/type/beat_matt"
+	urlGZHBeatMatt    = "http://gzh.cbdjj.com/api/device/notify/type/beat_matt"
+	urlCBDBeatBed     = "http://cbd.cbdjj.com/api/device/notify/type/beat_bed"
+	urlCBDCheckUpdate = "http://cbd.cbdjj.com/api/device/notify/type/check_update"
+	urlGZHCheckUpdate = "http://gzh.cbdjj.com/api/device/notify/type/check_update"
+	urlCBDMode        = "http://cbd.cbdjj.com/api/device/notify/type/mode"
+	urlCBDModeMatt    = "http://cbd.cbdjj.com/api/device/notify/type/mode_matt"
+	urlCBDModeBed     = "http://cbd.cbdjj.com/api/device/notify/type/mode_bed"
+)
+
+// Config 描述业务处理器的可配置行为。
+type Config struct {
+	EchoUnknownPacket bool // REDISYUN_ECHO_UNKNOWN，开启后向非设备 UDP 报文返回 Received:<原文>。
+}
+
+// Handler 负责单帧设备报文解析、Redis 读写、异步回调投递与应答帧生成。
+type Handler struct {
+	cfg       Config               // 控制非设备报文的处理方式。
+	store     *store.Store         // 管理设备在线信息、状态和回调地址等双库数据。
+	callbacks *callback.Dispatcher // 负责异步通知，由独立的 HTTP worker 发送。
+	logger    *slog.Logger         // 记录登录、交易和设备上报等业务事件。
+	logs      *logutil.Limiter     // 对短包、协议校验和依赖错误等高频日志限流。
+	metrics   *metrics.Metrics     // 与 UDP 和回调共享的处理计数器。
+	nowFn     func() time.Time     // 为应答时间和业务存储时间提供时钟。
+}
+
+// NewHandler 创建业务处理器。
+func NewHandler(cfg Config, st *store.Store, cb *callback.Dispatcher, logger *slog.Logger, logs *logutil.Limiter, m *metrics.Metrics) *Handler {
+	return &Handler{
+		cfg:       cfg,
+		store:     st,
+		callbacks: cb,
+		logger:    logger,
+		logs:      logs,
+		metrics:   m,
+		nowFn:     time.Now,
+	}
+}
+
+// HandlePacket 处理单个 UDP 报文并返回需要回写给设备的原始二进制应答列表。
+// 帧头解析成功后先刷新 :COM，再区分 09 系列主动上报和其他下发指令的应答。
+func (h *Handler) HandlePacket(ctx context.Context, data []byte, remote *net.UDPAddr) [][]byte {
+	if !protocol.IsDeviceFrame(data) {
+		h.metrics.UnknownPackets.Add(1)
+		// COMPAT: PHP redisreal.php:139-147 对非设备帧无条件回显 "Received:" . $data；
+		// Go 为防止 UDP 反射放大，生产默认关闭（仅 DEBUG/development 或 REDISYUN_ECHO_UNKNOWN=true 开启）。
+		if h.cfg.EchoUnknownPacket {
+			h.metrics.UnknownEchoed.Add(1)
+			reply := make([]byte, 0, len("Received:")+len(data))
+			reply = append(reply, "Received:"...)
+			reply = append(reply, data...)
+			return [][]byte{reply}
+		}
+		return nil
+	}
+
+	hdr, err := protocol.ParseFrameHeader(data)
+	if err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.header_invalid",
+			"len", len(data),
+			"remote", remoteString(remote),
+			"error", err,
+		)
+		return nil
+	}
+
+	// COMPAT: PHP redisreal.php:16-39 未对上行帧做 CRC16 或声明长度自检；
+	// Go 额外记录 CRCMismatches/LenMismatches 指标与日志，但保持不阻断业务处理。
+	if !hdr.CRCMatch {
+		h.metrics.CRCMismatches.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.crc_mismatch",
+			"macno", hdr.MacNo.String(),
+			"cmd", hdr.CmdHex,
+			"len", len(data),
+		)
+	}
+	if !hdr.LenMatch {
+		h.metrics.LenMismatches.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelDebug, "packet.len_mismatch",
+			"macno", hdr.MacNo.String(),
+			"cmd", hdr.CmdHex,
+			"len", len(data),
+			"declared_len", hdr.DeclaredLen,
+		)
+	}
+
+	now := h.nowFn()
+	macno := hdr.MacNo.String()
+	h.logger.DebugContext(ctx, "packet.parsed",
+		"macno", macno,
+		"cmd", hdr.CmdHex,
+		"addr_len", hdr.AddrLen,
+		"declared_len", hdr.DeclaredLen,
+		"len", len(data),
+		"crc_match", hdr.CRCMatch,
+		"len_match", hdr.LenMatch,
+	)
+
+	// 每个合法设备包都刷新 <macno>:COM 连接地址与活跃时间。
+	if remote != nil {
+		if err := h.store.SetCOM(ctx, macno, remote.IP.String(), remote.Port, now.Unix()); err != nil {
+			h.metrics.RedisErrors.Add(1)
+			h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_com_failed", "macno", macno, "error", err)
+		}
+	}
+
+	// 0x09 为设备主动上报指令大类（登录、心跳、交易/模式/定位/升级/处方），其余为设备对平台下发指令的应答（对齐 redisreal.php:39）。
+	if hdr.CmdHigh == 0x09 {
+		return h.handleActiveCmd(ctx, data, hdr, now)
+	}
+	h.handleDeviceResponse(ctx, data, hdr, now)
+	return nil
+}
+
+// handleActiveCmd 分派设备主动上报的 09 系列指令，并返回需要发送的协议应答。
+func (h *Handler) handleActiveCmd(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) [][]byte {
+	switch hdr.CmdLow {
+	case 0x01: // 登录
+		return h.handleLogon(ctx, data, hdr)
+	case 0x02: // 心跳
+		return h.handleHeartbeat(ctx, data, hdr, now)
+	case 0xC0: // 联机交易应答
+		h.handleOnlineReply(ctx, data, hdr)
+		return nil
+	case 0xC1: // 新版联机交易应答
+		return h.handleOnlineReplyNew(ctx, data, hdr)
+	case 0xC2: // 升级查询
+		h.handleCheckUpdate(ctx, data, hdr)
+		return nil
+	case 0xC3: // 升级应答
+		h.handleUpdate(ctx, data, hdr)
+		return nil
+	case 0xC6: // 设备模式
+		h.handleMode(ctx, data, hdr, now)
+		return nil
+	case 0xC8: // 高德定位
+		h.handleAmap(ctx, data, hdr)
+		return nil
+	case 0xCB: // 处方频率表应答
+		h.handlePrescriptionReply(ctx, data, hdr)
+		return nil
+	default:
+		return nil
+	}
+}
+
+// handleLogon 缓存首次登录标记和设备型号，投递登录回调后生成 ACK。
+// 后续心跳和模式报文使用缓存的型号选择解析器，写库失败时仍投递回调并生成设备 ACK。
+func (h *Handler) handleLogon(ctx context.Context, data []byte, hdr protocol.FrameHeader) [][]byte {
+	macno := hdr.MacNo.String()
+	if err := h.store.SetFirstLogin(ctx, macno); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_first_login_failed", "macno", macno, "error", err)
+	}
+
+	payload, mtype, short := protocol.ParseLogon(data, hdr)
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.logon_short", "macno", macno, "len", len(data))
+	}
+	if err := h.store.SetMType(ctx, macno, mtype); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_mtype_failed", "macno", macno, "error", err)
+	}
+
+	h.logger.InfoContext(ctx, "device.logon",
+		"macno", macno,
+		"mtype", mtype,
+		"rtype", payload["rtype"],
+		"imei", payload["imei"],
+		"ccid", payload["ccid"],
+	)
+
+	h.callbacks.Enqueue(h.newCallbackJob(ctx, "logon", urlCBDLogon, protocol.EncodePHPForm(payload), callback.LaneCritical, false))
+
+	return [][]byte{protocol.BuildLogonReply(hdr.PreCmd)}
+}
+
+// handleHeartbeat 根据缓存的设备型号处理扩展状态，并用状态库决定心跳应答中的设备状态。
+// 状态键缺失或查询失败时，仍按默认状态生成应答。
+// 型号缺失时走普通设备分支。基础心跳仍回 ACK，只有扩展心跳才写 :jump 并投递回调。
+func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) [][]byte {
+	macno := hdr.MacNo.String()
+
+	mtype, _, err := h.store.GetMType(ctx, macno)
+	if err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.get_mtype_failed", "macno", macno, "error", err)
+	}
+
+	switch {
+	case isMattMType(mtype):
+		if payload, ok, short := protocol.ParseBeatMatt(data, hdr); ok {
+			if short {
+				h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.beat_matt_short", "macno", macno, "len", len(data))
+			}
+			if err := h.store.SetJSON(ctx, macno+":jump", payload); err != nil {
+				h.metrics.RedisErrors.Add(1)
+				h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_jump_failed", "macno", macno, "error", err)
+			}
+			body := protocol.EncodePHPForm(payload)
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_matt", urlCBDBeatMatt, body, callback.LaneHeartbeat, false))
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_matt", urlGZHBeatMatt, body, callback.LaneHeartbeat, false))
+		}
+	case isBedMType(mtype):
+		if payload, ok, short := protocol.ParseBeatBed(data, hdr); ok {
+			if short {
+				h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.beat_bed_short", "macno", macno, "len", len(data))
+			}
+			if err := h.store.SetJSON(ctx, macno+":jump", payload); err != nil {
+				h.metrics.RedisErrors.Add(1)
+				h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_jump_failed", "macno", macno, "error", err)
+			}
+			body := protocol.EncodePHPForm(payload)
+			// 沿用 PHP redisreal.php:536-537 行为：床心跳仅回调 cbd，不回调 gzh。
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_bed", urlCBDBeatBed, body, callback.LaneHeartbeat, false))
+		}
+	default:
+		if payload, ok, short := protocol.ParseBeatDefault(data, hdr); ok {
+			if short {
+				h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.beat_short", "macno", macno, "len", len(data))
+			}
+			if err := h.store.SetJSON(ctx, macno+":jump", payload); err != nil {
+				h.metrics.RedisErrors.Add(1)
+				h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_jump_failed", "macno", macno, "error", err)
+			}
+			body := protocol.EncodePHPForm(payload)
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat", urlCBDBeat, body, callback.LaneHeartbeat, false))
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat", urlGZHBeat, body, callback.LaneHeartbeat, false))
+		}
+	}
+
+	status, found, err := h.store.GetDeviceStatus(ctx, macno)
+	if err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.get_device_status_failed", "macno", macno, "error", err)
+		status = ""
+	} else if !found {
+		h.metrics.DeviceStatusMisses.Add(1)
+		status = ""
+	} else if status != "enable" && status != "disable" && status != "hidden" {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "device.status_unexpected", "macno", macno, "status", status)
+	}
+
+	h.logger.DebugContext(ctx, "device.heartbeat",
+		"macno", macno,
+		"mtype", mtype,
+		"status", status,
+		"status_found", found,
+	)
+	return [][]byte{protocol.BuildHeartbeatReply(hdr.PreCmd, status, now)}
+}
+
+// handleOnlineReply 处理 09C0 开始和结束交易应答，回调目标来自主库的 :start 或 :stop 键。
+// 两种应答均走动态高优通道，由异步回调通知平台，设备侧保持静默。
+func (h *Handler) handleOnlineReply(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
+	macno := hdr.MacNo.String()
+	subType, payload, sysnum, short := protocol.ParseOnlineReply(data, hdr)
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.onlinereply_short", "macno", macno, "sub_type", subType, "len", len(data))
+	}
+	if payload == nil {
+		return
+	}
+
+	switch subType {
+	case 1: // 交易开始应答
+		// 为下发侧解除本次流水的超时监控，再查回调配置。即使回调无目标，这一步也会执行。
+		if err := h.store.DelResponse(ctx, macno, sysnum); err != nil {
+			h.metrics.RedisErrors.Add(1)
+			h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.del_response_failed", "macno", macno, "sysnum", sysnum, "error", err)
+		}
+		target, found, err := h.store.GetCallbackTarget(ctx, macno, "start")
+		if err != nil {
+			h.metrics.RedisErrors.Add(1)
+			h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.get_start_target_failed", "macno", macno, "error", err)
+			return
+		}
+		if !found {
+			return
+		}
+		payload["sign"] = target.Sign
+		payload["mactype"] = "start"
+		envelope := map[string]any{
+			"code": 1,
+			"msg":  "设备执行成功",
+			"data": payload,
+		}
+		h.logger.InfoContext(ctx, "device.online_start", "macno", macno, "sysnum", sysnum, "url", target.URL)
+		h.callbacks.Enqueue(h.newCallbackJob(ctx, "start", target.URL, protocol.EncodePHPForm(envelope), callback.LaneCritical, true))
+	case 2: // 交易完成应答
+		target, found, err := h.store.GetCallbackTarget(ctx, macno, "stop")
+		if err != nil {
+			h.metrics.RedisErrors.Add(1)
+			h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.get_stop_target_failed", "macno", macno, "error", err)
+			return
+		}
+		if !found {
+			return
+		}
+		payload["sign"] = target.Sign
+		payload["mactype"] = "stop"
+		envelope := map[string]any{
+			"code": 1,
+			"msg":  "设备执行成功",
+			"data": payload,
+		}
+		h.logger.InfoContext(ctx, "device.online_stop", "macno", macno, "sysnum", sysnum, "url", target.URL)
+		h.callbacks.Enqueue(h.newCallbackJob(ctx, "stop", target.URL, protocol.EncodePHPForm(envelope), callback.LaneCritical, true))
+	}
+}
+
+// handleOnlineReplyNew 处理 09C1 停止通知，投递固定目标的回调并向设备确认流水号。
+// 仅处理子类型 1，设备 ACK 在回调投递后生成，无需等待 HTTP 结果。
+func (h *Handler) handleOnlineReplyNew(ctx context.Context, data []byte, hdr protocol.FrameHeader) [][]byte {
+	macno := hdr.MacNo.String()
+	subType, payload, sysnum, short := protocol.ParseOnlineReplyNew(data, hdr)
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.onlinereplynew_short", "macno", macno, "sub_type", subType, "len", len(data))
+	}
+	if subType != 1 || payload == nil {
+		return nil
+	}
+
+	envelope := map[string]any{
+		"code": 1,
+		"msg":  "设备停止运行",
+		"data": payload,
+	}
+	body := protocol.EncodePHPForm(envelope)
+	h.logger.InfoContext(ctx, "device.online_new_stop", "macno", macno, "sysnum", sysnum, "stop_type", payload["stop_type"])
+	h.callbacks.Enqueue(h.newCallbackJob(ctx, "09C1_stop", urlCBDStop, body, callback.LaneCritical, false))
+	h.callbacks.Enqueue(h.newCallbackJob(ctx, "09C1_stop", urlGZHStop, body, callback.LaneCritical, false))
+
+	return [][]byte{protocol.BuildOnlineReplyNewAck(hdr.PreCmd, sysnum)}
+}
+
+// handleCheckUpdate 保存升级查询的设备状态，供回调下游决定后续升级流程。
+// 其他子类型也会写入仅含机号的记录，并向两个平台投递回调。
+func (h *Handler) handleCheckUpdate(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
+	macno := hdr.MacNo.String()
+	payload, short := protocol.ParseCheckUpdate(data, hdr)
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.check_update_short", "macno", macno, "len", len(data))
+	}
+	if err := h.store.SetJSON(ctx, macno+":check_update", payload); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_check_update_failed", "macno", macno, "error", err)
+	}
+	body := protocol.EncodePHPForm(payload)
+	h.logger.InfoContext(ctx, "device.check_update", "macno", macno, "status", payload["status"])
+	h.callbacks.Enqueue(h.newCallbackJob(ctx, "check_update", urlCBDCheckUpdate, body, callback.LaneCritical, false))
+	h.callbacks.Enqueue(h.newCallbackJob(ctx, "check_update", urlGZHCheckUpdate, body, callback.LaneCritical, false))
+}
+
+// handleUpdate 将设备升级结果保存到主库的 :update 键。
+// 下游可读取该键获取结果，此路径没有平台回调或设备 ACK。
+func (h *Handler) handleUpdate(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
+	macno := hdr.MacNo.String()
+	payload, short := protocol.ParseUpdate(data, hdr)
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.update_short", "macno", macno, "len", len(data))
+	}
+	if err := h.store.SetJSON(ctx, macno+":update", payload); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_update_failed", "macno", macno, "error", err)
+	}
+	h.logger.DebugContext(ctx, "device.update", "macno", macno, "flag", payload["flag"], "status", payload["status"])
+}
+
+// handleMode 按设备型号解析模式数据，并将同一份业务字段用于主库记录和回调。
+// Redis 记录包入 ctime/data，CBD 回调直接使用内部业务字段。
+func (h *Handler) handleMode(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) {
+	macno := hdr.MacNo.String()
+	mtype, _, err := h.store.GetMType(ctx, macno)
+	if err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.get_mtype_failed", "macno", macno, "error", err)
+	}
+
+	var (
+		payload map[string]any
+		short   bool
+		event   string
+		cbURL   string
+	)
+	switch {
+	case isMattMType(mtype):
+		payload, short = protocol.ParseModeMatt(data, hdr)
+		event = "mode_matt"
+		cbURL = urlCBDModeMatt
+	case isBedMType(mtype):
+		payload, short = protocol.ParseModeBed(data, hdr)
+		event = "mode_bed"
+		cbURL = urlCBDModeBed
+	default:
+		payload, short = protocol.ParseModeDefault(data, hdr)
+		event = "mode"
+		cbURL = urlCBDMode
+	}
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.mode_short", "macno", macno, "event", event, "len", len(data))
+	}
+	if err := h.store.SetJSON(ctx, macno+":09C6", map[string]any{"ctime": now.Unix(), "data": payload}); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_09C6_failed", "macno", macno, "error", err)
+	}
+	h.logger.DebugContext(ctx, "device.mode", "macno", macno, "event", event, "mtype", mtype)
+	h.callbacks.Enqueue(h.newCallbackJob(ctx, event, cbURL, protocol.EncodePHPForm(payload), callback.LaneCritical, false))
+}
+
+// handleAmap 将设备定位应答保存到与 09C8 指令对应的主库键。
+// 按下发端约定，坐标位于 data，外层 ctime 记录服务端接收时间。
+func (h *Handler) handleAmap(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
+	macno := hdr.MacNo.String()
+	payload, short := protocol.ParseAmap(data, hdr)
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.amap_short", "macno", macno, "len", len(data))
+	}
+	if err := h.store.SetJSON(ctx, macno+":09C8", map[string]any{"ctime": h.nowFn().Unix(), "data": payload}); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_09C8_failed", "macno", macno, "error", err)
+	}
+	h.logger.InfoContext(ctx, "device.amap", "macno", macno, "lat", payload["lat"], "lng", payload["lng"])
+}
+
+// handlePrescriptionReply 保存处方频率表应答，供下发端按 09CB 指令查询结果。
+func (h *Handler) handlePrescriptionReply(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
+	macno := hdr.MacNo.String()
+	payload, short := protocol.ParsePrescriptionReply(data, hdr)
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.prescription_short", "macno", macno, "len", len(data))
+	}
+	if err := h.store.SetJSON(ctx, macno+":09CB", map[string]any{"ctime": h.nowFn().Unix(), "data": payload}); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_09CB_failed", "macno", macno, "error", err)
+	}
+	h.logger.InfoContext(ctx, "device.prescription_reply",
+		"macno", macno,
+		"result", payload["result"],
+		"prescription_no", payload["prescription_no"],
+	)
+}
+
+// handleDeviceResponse 将非 09 系列下发应答写入 <macno>:<CmdHex>。
+// 0084 和 0004 的地址端口结果也写 Redis，并额外记录 device.server_info 日志。
+func (h *Handler) handleDeviceResponse(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) {
+	macno := hdr.MacNo.String()
+	save, isServerInfo, short := protocol.ParseDeviceResponse(data, hdr, now.Unix())
+	if short {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.response_short",
+			"macno", macno,
+			"com", hdr.CmdHex,
+			"len", len(data),
+			"data", hex.EncodeToString(data),
+		)
+	}
+	if err := h.store.SetJSON(ctx, macno+":"+hdr.CmdHex, map[string]any{"ctime": now.Unix(), "data": save}); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_response_failed", "macno", macno, "com", hdr.CmdHex, "error", err)
+	}
+	if isServerInfo {
+		h.logger.InfoContext(ctx, "device.server_info",
+			"macno", macno,
+			"com", hdr.CmdHex,
+			"server", save["server"],
+			"port", save["port"],
+		)
+	} else {
+		h.logger.DebugContext(ctx, "device.response", "macno", macno, "com", hdr.CmdHex)
+	}
+}
+
+// isMattMType 匹配登录缓存（<macno>_mtype）中的床垫系列型号（对齐 redisreal.php:74,216）：
+//   - "000c", "800c"：带四区加热（top_left/lower_left/top_right/lower_right）与 48h 定时字段；
+//   - "001c", "801c"：基础床垫型号，扩展心跳不含四区加热字段。
+func isMattMType(mtype string) bool {
+	switch mtype {
+	case "000c", "800c", "001c", "801c":
+		return true
+	default:
+		return false
+	}
+}
+
+// isBedMType 匹配智能床系列型号（"0030", "8030"，对齐 redisreal.php:76,218），采用独立背部与腿部加热字段布局。
+func isBedMType(mtype string) bool {
+	return mtype == "0030" || mtype == "8030"
+}
+
+func (h *Handler) newCallbackJob(ctx context.Context, event, url, body string, lane callback.Lane, isDynamic bool) callback.Job {
+	return callback.Job{
+		TraceID:    logutil.TraceIDFromContext(ctx),
+		TraceStart: logutil.TraceStartFromContext(ctx),
+		Tracker:    logutil.TraceTrackerFromContext(ctx),
+		Event:      event,
+		URL:        url,
+		Body:       body,
+		Lane:       lane,
+		IsDynamic:  isDynamic,
+	}
+}
+
+func remoteString(addr *net.UDPAddr) string {
+	if addr == nil {
+		return ""
+	}
+	return addr.String()
+}

@@ -127,7 +127,12 @@ func (s *Server) handleTerminal(t *terminal) {
 			if t.ctx.Err() != nil {
 				return
 			}
-			s.pushText(t, s.handler.Reply(t.fd, string(message)), "ws.ack_failed")
+			start := time.Now()
+			msgCtx := logutil.WithTraceStart(logutil.WithTraceID(t.ctx, logutil.NewTraceID()), start)
+			s.logs.DebugContext(msgCtx, "ws.message_received", "fd", t.fd, "bytes", len(message))
+			reply := s.handler.Reply(t.fd, string(message))
+			s.pushText(t, reply, "ws.ack_failed")
+			s.logs.DebugContext(msgCtx, "trace.done", "total_cost", time.Since(start), "fd", t.fd, "reply_bytes", len(reply))
 		}
 	}
 }
