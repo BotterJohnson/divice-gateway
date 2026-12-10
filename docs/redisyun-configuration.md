@@ -1,0 +1,87 @@
+# RedisYun 配置与维护手册
+
+[RedisYun 专用配置样例](../internal/redisyun/.env.example)可作为新环境的起点。它列出当前程序读取的配置、样例值及用途。需要保留已有线上设置时，先把对应值迁入新文件，再切换启动配置。连接密码和中转密钥填写在部署环境中，样例中的空密码用于本地无认证的 Redis。
+
+## 选择配置文件
+
+程序默认从当前工作目录读取 `internal/redisyun/.env`，也可通过进程环境变量 `REDISYUN_ENV_FILE` 指定自定义配置文件路径。以下命令从仓库根目录启动，分别适用于 Windows PowerShell 和 Linux：
+
+```powershell
+$config = 'internal/redisyun/.env'
+if (-not (Test-Path -LiteralPath $config)) {
+    Copy-Item -LiteralPath internal/redisyun/.env.example -Destination $config
+}
+# 按目标环境修改 $config 后直接启动（默认即读取 internal/redisyun/.env）。
+go run ./cmd/redisyun
+```
+
+```bash
+cp -n internal/redisyun/.env.example internal/redisyun/.env
+# 按目标环境修改 internal/redisyun/.env 后直接启动。
+go run ./cmd/redisyun
+```
+
+读取优先级为进程环境、配置文件、程序默认值，同一来源中标准键优先于旧别名。进程环境的空值也属于显式配置，例如 `REDIS_PASSWORD=` 会清除文件里的密码。文件缺失时使用进程环境和默认值。文件存在但读取或解析失败会阻止启动。`REDISYUN_ENV_FILE` 只在进程环境中设置，配置随进程启动加载。
+
+消息网关与 RedisYun 已各自独立维护配置文件：消息网关使用 `internal/message/.env`（样例见 `internal/message/.env.example`），RedisYun 使用 `internal/redisyun/.env`（样例见 `internal/redisyun/.env.example`）。
+
+## 配置项
+
+### Redis
+
+| 配置项 | 程序默认值 | 用途 |
+| --- | --- | --- |
+| `REDIS_HOST` | `127.0.0.1` | 单节点 Redis 主机名或 IP，两个客户端共用。 |
+| `REDIS_PORT` | `6379` | Redis TCP 端口，范围 `1–65535`。旧别名 `REDIS_PROT`。 |
+| `REDIS_PASSWORD` | 代码保留旧版默认密码 | Redis 认证密码。旧别名 `REDIS_PASSWD`。样例显式设为空，用于无密码的本地 Redis。 |
+| `REDISYUN_MAIN_DB` | `0` | 主业务库，保存设备 UDP 地址、机型、交易回调配置和上报结果。 |
+| `REDISYUN_DEVICE_DB` | `12` | 设备状态库，影响心跳回包的 `enable`、`disable` 和 `hidden` 状态。 |
+| `REDISYUN_DEVICE_PREFIX` | `gdnjzncdxt_` | 状态键前缀，后接机号，例如 `gdnjzncdxt_0011223344556677`。 |
+| `REDISYUN_REDIS_POOL_SIZE` | `64` | 每个 go-redis 客户端的基础连接池大小，须为正整数。主业务库和设备状态库分别创建连接池。 |
+
+`REDISYUN_REDIS_POOL_SIZE=64` 会为两个池分别设置 `PoolSize=64`。每池的 `MinIdleConns` 是 `min(16, PoolSize)`，默认各为 16；若改为 `8`，每池最小空闲目标随之改为 8。代码未设置 go-redis 的 `MaxActiveConns`，因此基础池大小不能用来推导 Redis 的硬连接数上限。连接、读、写超时各为 2 秒，存储层另给每次 Redis 操作设置 2 秒上下文期限。单帧若执行多次 Redis 操作，各操作分别申请期限。空闲连接目标和这些超时目前由代码决定。
+
+启动时程序探测两个逻辑库。两库探活成功会记录 `Redis 双库连接成功`。遇到连接或认证故障，程序记录警告并继续启动 UDP 监听；设备状态查询失败时，心跳采用默认状态应答。设备状态键缺失与 Redis 请求出错分别计数。
+
+### UDP、回显和中转
+
+| 配置项 | 程序默认值 | 用途 |
+| --- | --- | --- |
+| `REDISYUN_UDP_ADDR` | `0.0.0.0:7518` | IPv4 主监听。设备上报、回包和中转下行共用它。 |
+| `REDISYUN_SHARDS` | `32` | 分片数，每个分片一个消费协程，同一机号按入队顺序处理。 |
+| `REDISYUN_SHARD_QUEUE_SIZE` | `256` | 单个分片的等待队列容量。满时丢弃该分片的新报文。 |
+| `REDISYUN_LOG_LEVEL` | `INFO` | 日志阈值，兼容旧键 `LOG_LEVEL`。常用值为 `DEBUG`、`INFO`、`WARN`、`ERROR`。 |
+| `REDISYUN_ECHO_UNKNOWN` | 根据日志级别和环境推导 | 显式 `true` 时，非设备包收到 `Received:` 回显。显式 `false` 关闭。省略或留空时，`DEBUG` 或 `SZLD_ENV=development` 会开启。 |
+| `DEVICE_RELAY_HOST` | 空 | 非空启用中转。值为 `127.0.0.1` 或 `localhost` 时默认只绑定环回地址，其他非空值默认绑定 `0.0.0.0`。 |
+| `DEVICE_RELAY_BIND` | 根据 `DEVICE_RELAY_HOST` 推导 | 显式指定中转监听的本地 IPv4 地址。单独填写此项不会开启中转。 |
+| `DEVICE_RELAY_PORT` | `7519` | 中转监听端口，范围 `1–65535`。 |
+| `DEVICE_RELAY_ALLOW_IPS` | 空 | 逗号分隔的来源 IP 字面值，支持多项。未配置时按代码允许环回、私网和链路本地等地址。配置了名单但所有项无效时，中转拒绝请求，并在启动时记录 `relay.invalid_allow_ip`。 |
+| `DEVICE_RELAY_SECRET` | 空 | 非空时校验发送端 JSON 的 `secret`。 |
+
+### HTTP 回调
+
+| 配置项 | 程序默认值 | 用途 |
+| --- | --- | --- |
+| `DEVICE_CALLBACK_URL` | 空 | 可选回调基地址，留空时使用业务原地址。有值时选中的固定域名会使用新基地址和原始转义路径。 |
+| `DEVICE_CALLBACK_HOST` | `cbd.cbdjj.com` | 改写时选用的原域名，可以选 `cbd.cbdjj.com` 或 `gzh.cbdjj.com`。另一个固定域名会被跳过。第三方动态目标维持原地址。 |
+| `REDISYUN_CRITICAL_QUEUE_SIZE` | `2048` | 固定高优通道的等待队列容量。动态 `09C0` 通道队列容量为 `max(64, 此值 / 4)`。 |
+| `REDISYUN_CRITICAL_WORKERS` | `16` | 固定高优通道的 worker 数。动态 `09C0` 通道共享 `max(2, 此值 / 2)` 个 worker。 |
+| `REDISYUN_HEARTBEAT_QUEUE_SIZE` | `4096` | CBD 和 GZH 各自的心跳队列容量。其他目标共享 `max(128, 此值 / 4)` 容量。 |
+| `REDISYUN_HEARTBEAT_WORKERS` | `16` | CBD 和 GZH 各自的心跳 worker 数。其他目标共享 `max(2, 此值 / 4)` 个 worker。 |
+
+回调按改写后的最终域名分配通道。比如将 CBD 回调指向本机测试接收地址时，该心跳流量会走其他目标共享通道。动态 `09C0` 的同目标配额统计排队中和执行中的任务，配额大小等于动态通道总队列容量。动态回调与固定高优回调隔离，各动态目标之间仍共享 worker。
+
+默认回调连接超时为 5 秒、总请求超时为 8 秒，由代码设置。队列满时拒绝本次入队并写限流日志。分发器发送失败会记录结果，业务层未配置自动重试。正常停机先停止收包，随后排空 UDP 分片，再排空 HTTP 回调。两个阶段共用 10 秒期限，超时后会取消对应工作并等待 worker 退出。
+
+## 常见排查入口
+
+| 表现或日志 | 首先核对 |
+| --- | --- |
+| Redis 探活失败，服务仍显示已启动 | 确认实际配置文件位置、环境覆写、认证密码、逻辑库编号以及数据库是否可达。 |
+| 心跳正常，但状态与下游配置不同 | 检查设备状态库和键前缀。对照 Redis 中实际的机号键及 `enable`、`disable`、`hidden`。 |
+| `udp.shard_queue_full` | 区分是否集中在同一分片，排查前序报文是否阻塞于 Redis，再看分片数与队列容量。 |
+| `callback.*_queue_full` | 按事件和最终目标域名确认队列，核对回调 URL 改写后的归属，再检查下游响应时延。 |
+| `callback.post_failed` 或 `callback.http_status` | 前者查看 URL、连接和请求超时，后者查看下游 HTTP 错误码。 |
+| `redisyun.stopped` 中 `replies_sent` 高于客户端回包数 | 该计数表示数据已写给本地 UDP socket。结合客户端超时和网络数据定位差值。 |
+
+读取配置和默认值从 [gateway/config.go](../internal/redisyun/gateway/config.go) 开始。收包与关停见 [udp/server.go](../internal/redisyun/udp/server.go)，按指令读写 Redis 和生成应答见 [handler/handler.go](../internal/redisyun/handler/handler.go)，回调路由和队列见 [callback/dispatcher.go](../internal/redisyun/callback/dispatcher.go)。实测部署与兼容性结论见 [PHP 与 Go 部署对照及实测报告](redisyun-deployment-parity.md)。

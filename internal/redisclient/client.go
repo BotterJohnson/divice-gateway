@@ -18,17 +18,44 @@ type RedisUtil struct {
 
 // NewRedisUtil 创建可并发复用的 Redis 客户端，并验证连接。
 func NewRedisUtil(ctx context.Context, cfg RedisConfig) (*RedisUtil, error) {
-	client := redis.NewClient(&redis.Options{
+	util := NewRedisUtilNoPing(cfg)
+	if err := util.Ping(ctx); err != nil {
+		_ = util.Close()
+		return nil, fmt.Errorf("Redis PING %s 失败: %w", cfg.Addr, err)
+	}
+	return util, nil
+}
+
+// NewRedisUtilNoPing 创建可并发复用的 Redis 客户端，不在构造阶段执行 PING。
+// 适用于允许在 Redis 短暂不可用时仍继续提供降级服务的进程。
+func NewRedisUtilNoPing(cfg RedisConfig) *RedisUtil {
+	opts := &redis.Options{
 		Addr:                  cfg.Addr,
 		Password:              cfg.Password,
 		DB:                    cfg.DB,
-		ContextTimeoutEnabled: true,
-	})
-	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("Redis PING %s 失败: %w", cfg.Addr, err)
+		ContextTimeoutEnabled: true, // Redis 命令同时受调用方上下文的期限约束。
 	}
-	return &RedisUtil{client: client}, nil
+	if cfg.PoolSize > 0 {
+		opts.PoolSize = cfg.PoolSize
+	}
+	if cfg.MinIdleConns > 0 {
+		opts.MinIdleConns = cfg.MinIdleConns
+	}
+	if cfg.DialTimeout > 0 {
+		opts.DialTimeout = cfg.DialTimeout
+	}
+	if cfg.ReadTimeout > 0 {
+		opts.ReadTimeout = cfg.ReadTimeout
+	}
+	if cfg.WriteTimeout > 0 {
+		opts.WriteTimeout = cfg.WriteTimeout
+	}
+	return &RedisUtil{client: redis.NewClient(opts)}
+}
+
+// Ping 验证 Redis 连接可用性。
+func (r *RedisUtil) Ping(ctx context.Context) error {
+	return r.client.Ping(ctx).Err()
 }
 
 // Set 写入键值，expiration 为 0 时不设置过期时间。

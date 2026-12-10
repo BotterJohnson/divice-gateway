@@ -1,0 +1,100 @@
+// 本文件实现可选的本地 UDP 中转监听（默认 7519），用于本地开发通过 7518 socket 向设备下行发包。
+// COMPAT: 对应 PHP redisyun.php:35-70。
+package udp
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"net/netip"
+
+	"gateway-szld/internal/logutil"
+)
+
+// relayPacket 是中转监听接收的 JSON 指令，指定下行目标与原始设备报文。
+type relayPacket struct {
+	IP string `json:"ip"` // 目标设备 IPv4 地址。
+	// COMPAT: PHP redisyun.php:60-63 弱类型允许字符串端口（如 "7518"），Go 强类型仅接受 JSON 整数。
+	Port    int    `json:"port"`    // 目标设备 UDP 端口，范围 1–65535。
+	Command string `json:"command"` // 下发到设备的原始二进制报文，使用标准 Base64 编码。
+	Secret  string `json:"secret"`  // 发起方提供的中转共享密钥。
+}
+
+// readRelayLoop 接收中转指令，并在关停时结束中转读循环。
+func (s *Server) readRelayLoop(ctx context.Context) {
+	buf := make([]byte, udpReadBufferSize)
+	for {
+		n, remote, err := s.relayConn.ReadFromUDP(buf)
+		if err != nil {
+			if s.stopping.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				if s.stopping.Load() || ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			s.logs.Limited(slog.LevelWarn, "relay.read_failed", "error", err)
+			continue
+		}
+		s.handleRelayPacket(buf[:n], remote)
+	}
+}
+
+// handleRelayPacket 校验来源、共享密钥和目标地址，再通过主监听向设备发送指令。
+func (s *Server) handleRelayPacket(data []byte, remote *net.UDPAddr) {
+	if remote == nil || !s.isRelaySourceAllowed(remote.IP) {
+		s.metrics.RelayRejected.Add(1)
+		return
+	}
+	var pkt relayPacket
+	if err := json.Unmarshal(data, &pkt); err != nil {
+		s.metrics.RelayRejected.Add(1)
+		return
+	}
+	if s.cfg.RelaySecret != "" && subtle.ConstantTimeCompare([]byte(s.cfg.RelaySecret), []byte(pkt.Secret)) != 1 {
+		s.metrics.RelayRejected.Add(1)
+		return
+	}
+	ip := net.ParseIP(pkt.IP)
+	if ip == nil || ip.To4() == nil || pkt.Port < 1 || pkt.Port > 65535 || pkt.Command == "" {
+		s.metrics.RelayRejected.Add(1)
+		return
+	}
+	cmd, err := base64.StdEncoding.DecodeString(pkt.Command)
+	if err != nil {
+		s.metrics.RelayRejected.Add(1)
+		return
+	}
+	// 设备侧看到的是主监听的源端口，与普通协议下行报文一致。
+	target := &net.UDPAddr{IP: ip.To4(), Port: pkt.Port}
+	if _, err := s.deviceConn.WriteToUDP(cmd, target); err != nil {
+		s.metrics.ReplySendErrors.Add(1)
+		relayCtx := logutil.WithTraceID(context.Background(), logutil.NewTraceID())
+		s.logs.LimitedContext(relayCtx, slog.LevelWarn, "relay.forward_failed", "target", target.String(), "error", err)
+		return
+	}
+	s.metrics.RelayForwarded.Add(1)
+}
+
+// isRelaySourceAllowed 优先使用显式白名单，配置错误导致名单为空时仍拒绝请求。
+func (s *Server) isRelaySourceAllowed(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if s.hasAllowList {
+		_, allowed := s.allowIPs[addr]
+		return allowed
+	}
+	// COMPAT: 对应 PHP redisyun.php:50-52 (FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE)；
+	// 未配置白名单时仅允许环回/私网/链路本地/未指定地址，边缘 IANA 保留段（如 CGNAT 100.64.0.0/10）未放行。
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified()
+}

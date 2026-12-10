@@ -1,0 +1,760 @@
+{
+  "Started": "2026-12-10T10:12:26.3904604+08:00",
+  "Targets": [
+    {
+      "Name": "PHP-local",
+      "UDP": "127.0.0.1:27518",
+      "Admin": "http://127.0.0.1:28581",
+      "CallbackURL": "http://fixture-http:28581"
+    },
+    {
+      "Name": "Go-linux",
+      "UDP": "192.168.11.163:27518",
+      "Admin": "http://127.0.0.1:28582",
+      "CallbackURL": "http://fixture-http:28581"
+    }
+  ],
+  "Business": [
+    {
+      "Name": "非设备报文回显",
+      "InputHex": "7061726974792d70696e67",
+      "ExpectedReplyHex": "52656365697665643a7061726974792d70696e67",
+      "ExpectedCallback": "",
+      "ExpectedRedisKey": "",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "reply",
+          "ReplyHex": "52656365697665643a7061726974792d70696e67",
+          "ReplyMS": 3.7794,
+          "RedisChanges": {},
+          "NewCallbacks": null,
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "reply",
+          "ReplyHex": "52656365697665643a7061726974792d70696e67",
+          "ReplyMS": 26.1708,
+          "RedisChanges": {},
+          "NewCallbacks": null,
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "0901 床垫登录",
+      "InputHex": "3aa3000000060011223344556677003009010000000c000000660000000111223344556677880000000000003839383630343031313032303330343035303630bedf",
+      "ExpectedReplyHex": "3aa300000006001122334455667700030901007a22",
+      "ExpectedCallback": "/api/device/notify/type/logon",
+      "ExpectedRedisKey": "0011223344556677_mtype",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa300000006001122334455667700030901007a22",
+          "ReplyMS": 5.3351,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868746}",
+            "0011223344556677_is_first_login": "1",
+            "0011223344556677_mtype": "000c"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/logon",
+              "Body": "macno=0011223344556677\u0026mtype=000c\u0026rtype=102\u0026addr=1\u0026imei=1122334455667788\u0026ccid=89860401102030405060"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa300000006001122334455667700030901007a22",
+          "ReplyMS": 10.6444,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868746}",
+            "0011223344556677_is_first_login": "1",
+            "0011223344556677_mtype": "000c"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/logon",
+              "Body": "addr=1\u0026ccid=89860401102030405060\u0026imei=1122334455667788\u0026macno=0011223344556677\u0026mtype=000c\u0026rtype=102"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "0902 基础心跳",
+      "InputHex": "3aa3000000060011223344556677000d09020000000000000000000000cf48",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "",
+      "ExpectedRedisKey": "",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa3000000060011223344556677000b09020107ea0c0a0a0c1a14ac1e",
+          "ReplyMS": 4.7069,
+          "RedisChanges": {},
+          "NewCallbacks": [],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa3000000060011223344556677000b09020107ea0c0a0a0c1a14ac1e",
+          "ReplyMS": 11.4088,
+          "RedisChanges": {},
+          "NewCallbacks": [],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "0902 四区床垫扩展心跳",
+      "InputHex": "3aa3000000060011223344556677007a090200000000000000000900000501032d0000270f0000000032322e35343331000000000000003131342e30353739000000000000000000000000000000000102000c000000000000002600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000671",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "/api/device/notify/type/beat_matt",
+      "ExpectedRedisKey": "0011223344556677:jump",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa3000000060011223344556677000b09020107ea0c0a0a0c1a14ac1e",
+          "ReplyMS": 4.3481,
+          "RedisChanges": {
+            "0011223344556677:jump": "{\"mattress_flag\":[\"1\",\"0\",\"1\",\"0\",\"0\",\"0\",\"0\",\"0\"],\"status\":1,\"s_min\":3,\"s_sec\":45,\"sysnum\":9999,\"lat\":\"22.5431\",\"lng\":\"114.0579\",\"version\":\"0102\",\"dev_type\":\"000c\",\"mattress\":{\"top_left\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":38},\"lower_left\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"top_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"lower_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0}},\"sj_hour\":0,\"sj_min\":0,\"sj_sec\":0,\"macno\":\"0011223344556677\",\"mactype\":\"jump\"}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/beat_matt",
+              "Body": "mattress_flag%5B0%5D=1\u0026mattress_flag%5B1%5D=0\u0026mattress_flag%5B2%5D=1\u0026mattress_flag%5B3%5D=0\u0026mattress_flag%5B4%5D=0\u0026mattress_flag%5B5%5D=0\u0026mattress_flag%5B6%5D=0\u0026mattress_flag%5B7%5D=0\u0026status=1\u0026s_min=3\u0026s_sec=45\u0026sysnum=9999\u0026lat=22.5431\u0026lng=114.0579\u0026version=0102\u0026dev_type=000c\u0026mattress%5Btop_left%5D%5Bflag%5D=0\u0026mattress%5Btop_left%5D%5Bhour%5D=0\u0026mattress%5Btop_left%5D%5Bmin%5D=0\u0026mattress%5Btop_left%5D%5Bsec%5D=0\u0026mattress%5Btop_left%5D%5Bset_hour%5D=0\u0026mattress%5Btop_left%5D%5Bset_min%5D=0\u0026mattress%5Btop_left%5D%5Bset_temp%5D=0\u0026mattress%5Btop_left%5D%5Btemp%5D=38\u0026mattress%5Blower_left%5D%5Bflag%5D=0\u0026mattress%5Blower_left%5D%5Bhour%5D=0\u0026mattress%5Blower_left%5D%5Bmin%5D=0\u0026mattress%5Blower_left%5D%5Bsec%5D=0\u0026mattress%5Blower_left%5D%5Bset_hour%5D=0\u0026mattress%5Blower_left%5D%5Bset_min%5D=0\u0026mattress%5Blower_left%5D%5Bset_temp%5D=0\u0026mattress%5Blower_left%5D%5Btemp%5D=0\u0026mattress%5Btop_right%5D%5Bflag%5D=0\u0026mattress%5Btop_right%5D%5Bhour%5D=0\u0026mattress%5Btop_right%5D%5Bmin%5D=0\u0026mattress%5Btop_right%5D%5Bsec%5D=0\u0026mattress%5Btop_right%5D%5Bset_hour%5D=0\u0026mattress%5Btop_right%5D%5Bset_min%5D=0\u0026mattress%5Btop_right%5D%5Bset_temp%5D=0\u0026mattress%5Btop_right%5D%5Btemp%5D=0\u0026mattress%5Blower_right%5D%5Bflag%5D=0\u0026mattress%5Blower_right%5D%5Bhour%5D=0\u0026mattress%5Blower_right%5D%5Bmin%5D=0\u0026mattress%5Blower_right%5D%5Bsec%5D=0\u0026mattress%5Blower_right%5D%5Bset_hour%5D=0\u0026mattress%5Blower_right%5D%5Bset_min%5D=0\u0026mattress%5Blower_right%5D%5Bset_temp%5D=0\u0026mattress%5Blower_right%5D%5Btemp%5D=0\u0026sj_hour=0\u0026sj_min=0\u0026sj_sec=0\u0026macno=0011223344556677\u0026mactype=jump"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa3000000060011223344556677000b09020107ea0c0a0a0c1a14ac1e",
+          "ReplyMS": 11.7073,
+          "RedisChanges": {
+            "0011223344556677:jump": "{\"dev_type\":\"000c\",\"lat\":\"22.5431\",\"lng\":\"114.0579\",\"macno\":\"0011223344556677\",\"mactype\":\"jump\",\"mattress\":{\"lower_left\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"lower_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"top_left\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":38},\"top_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0}},\"mattress_flag\":[\"1\",\"0\",\"1\",\"0\",\"0\",\"0\",\"0\",\"0\"],\"s_min\":3,\"s_sec\":45,\"sj_hour\":0,\"sj_min\":0,\"sj_sec\":0,\"status\":1,\"sysnum\":9999,\"version\":\"0102\"}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/beat_matt",
+              "Body": "dev_type=000c\u0026lat=22.5431\u0026lng=114.0579\u0026macno=0011223344556677\u0026mactype=jump\u0026mattress%5Blower_left%5D%5Bflag%5D=0\u0026mattress%5Blower_left%5D%5Bhour%5D=0\u0026mattress%5Blower_left%5D%5Bmin%5D=0\u0026mattress%5Blower_left%5D%5Bsec%5D=0\u0026mattress%5Blower_left%5D%5Bset_hour%5D=0\u0026mattress%5Blower_left%5D%5Bset_min%5D=0\u0026mattress%5Blower_left%5D%5Bset_temp%5D=0\u0026mattress%5Blower_left%5D%5Btemp%5D=0\u0026mattress%5Blower_right%5D%5Bflag%5D=0\u0026mattress%5Blower_right%5D%5Bhour%5D=0\u0026mattress%5Blower_right%5D%5Bmin%5D=0\u0026mattress%5Blower_right%5D%5Bsec%5D=0\u0026mattress%5Blower_right%5D%5Bset_hour%5D=0\u0026mattress%5Blower_right%5D%5Bset_min%5D=0\u0026mattress%5Blower_right%5D%5Bset_temp%5D=0\u0026mattress%5Blower_right%5D%5Btemp%5D=0\u0026mattress%5Btop_left%5D%5Bflag%5D=0\u0026mattress%5Btop_left%5D%5Bhour%5D=0\u0026mattress%5Btop_left%5D%5Bmin%5D=0\u0026mattress%5Btop_left%5D%5Bsec%5D=0\u0026mattress%5Btop_left%5D%5Bset_hour%5D=0\u0026mattress%5Btop_left%5D%5Bset_min%5D=0\u0026mattress%5Btop_left%5D%5Bset_temp%5D=0\u0026mattress%5Btop_left%5D%5Btemp%5D=38\u0026mattress%5Btop_right%5D%5Bflag%5D=0\u0026mattress%5Btop_right%5D%5Bhour%5D=0\u0026mattress%5Btop_right%5D%5Bmin%5D=0\u0026mattress%5Btop_right%5D%5Bsec%5D=0\u0026mattress%5Btop_right%5D%5Bset_hour%5D=0\u0026mattress%5Btop_right%5D%5Bset_min%5D=0\u0026mattress%5Btop_right%5D%5Bset_temp%5D=0\u0026mattress%5Btop_right%5D%5Btemp%5D=0\u0026mattress_flag%5B0%5D=1\u0026mattress_flag%5B1%5D=0\u0026mattress_flag%5B2%5D=1\u0026mattress_flag%5B3%5D=0\u0026mattress_flag%5B4%5D=0\u0026mattress_flag%5B5%5D=0\u0026mattress_flag%5B6%5D=0\u0026mattress_flag%5B7%5D=0\u0026s_min=3\u0026s_sec=45\u0026sj_hour=0\u0026sj_min=0\u0026sj_sec=0\u0026status=1\u0026sysnum=9999\u0026version=0102"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C0 开始交易",
+      "InputHex": "3aa3000000060011223344556677000e09c00100010000303900010932003f31",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "/dynamic/start",
+      "ExpectedRedisKey": "",
+      "ExpectedDeletedKey": "0011223344556677:response_12345",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.4056,
+          "RedisChanges": {
+            "0011223344556677:response_12345": null
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/dynamic/start",
+              "Body": "code=1\u0026msg=%E8%AE%BE%E5%A4%87%E6%89%A7%E8%A1%8C%E6%88%90%E5%8A%9F\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bsysnum%5D=12345\u0026data%5Bmacnum%5D=67890\u0026data%5Bstatus%5D=1\u0026data%5Bctime%5D=1796868746\u0026data%5Bsign%5D=987654\u0026data%5Bmactype%5D=start"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.7337,
+          "RedisChanges": {
+            "0011223344556677:response_12345": null
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/dynamic/start",
+              "Body": "code=1\u0026data%5Bctime%5D=1796868746\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bmacnum%5D=67890\u0026data%5Bmactype%5D=start\u0026data%5Bsign%5D=987654\u0026data%5Bstatus%5D=1\u0026data%5Bsysnum%5D=12345\u0026msg=%E8%AE%BE%E5%A4%87%E6%89%A7%E8%A1%8C%E6%88%90%E5%8A%9F"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C0 结束交易",
+      "InputHex": "3aa3000000060011223344556677001609c0020001000030390001093203000001c80000031546dc",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "/dynamic/stop",
+      "ExpectedRedisKey": "",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.2079,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868747}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/dynamic/stop",
+              "Body": "code=1\u0026msg=%E8%AE%BE%E5%A4%87%E6%89%A7%E8%A1%8C%E6%88%90%E5%8A%9F\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bsysnum%5D=12345\u0026data%5Bmacnum%5D=67890\u0026data%5Bstatus%5D=1\u0026data%5Btype%5D=3\u0026data%5Bmoney%5D=456\u0026data%5Btime%5D=789\u0026data%5Bctime%5D=1796868747\u0026data%5Bsign%5D=987654\u0026data%5Bmactype%5D=stop"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.2492,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868747}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/dynamic/stop",
+              "Body": "code=1\u0026data%5Bctime%5D=1796868747\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bmacnum%5D=67890\u0026data%5Bmactype%5D=stop\u0026data%5Bmoney%5D=456\u0026data%5Bsign%5D=987654\u0026data%5Bstatus%5D=1\u0026data%5Bsysnum%5D=12345\u0026data%5Btime%5D=789\u0026data%5Btype%5D=3\u0026msg=%E8%AE%BE%E5%A4%87%E6%89%A7%E8%A1%8C%E6%88%90%E5%8A%9F"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C1 新版交易应答",
+      "InputHex": "3aa3000000060011223344556677000809c10100001e6c0a016f",
+      "ExpectedReplyHex": "3aa3000000060011223344556677000809c10100001e6ca325ac",
+      "ExpectedCallback": "/api/device/notify/type/stop",
+      "ExpectedRedisKey": "",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa3000000060011223344556677000809c10100001e6ca325ac",
+          "ReplyMS": 2.7982,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868748}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/stop",
+              "Body": "code=1\u0026msg=%E8%AE%BE%E5%A4%87%E5%81%9C%E6%AD%A2%E8%BF%90%E8%A1%8C\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bsysnum%5D=7788\u0026data%5Bstop_type%5D=0A\u0026data%5Bmactype%5D=stop"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "reply",
+          "ReplyHex": "3aa3000000060011223344556677000809c10100001e6ca325ac",
+          "ReplyMS": 25.6551,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868748}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/stop",
+              "Body": "code=1\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bmactype%5D=stop\u0026data%5Bstop_type%5D=0A\u0026data%5Bsysnum%5D=7788\u0026msg=%E8%AE%BE%E5%A4%87%E5%81%9C%E6%AD%A2%E8%BF%90%E8%A1%8C"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C2 升级查询",
+      "InputHex": "3aa3000000060011223344556677000c09c2020000000000000000076a37",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "/api/device/notify/type/check_update",
+      "ExpectedRedisKey": "0011223344556677:check_update",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.071,
+          "RedisChanges": {
+            "0011223344556677:check_update": "{\"macno\":\"0011223344556677\",\"status\":7,\"ctime\":1796868748}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/check_update",
+              "Body": "macno=0011223344556677\u0026status=7\u0026ctime=1796868748"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.2061,
+          "RedisChanges": {
+            "0011223344556677:check_update": "{\"ctime\":1796868748,\"macno\":\"0011223344556677\",\"status\":7}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/check_update",
+              "Body": "ctime=1796868748\u0026macno=0011223344556677\u0026status=7"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C3 升级应答",
+      "InputHex": "3aa3000000060011223344556677000409c30307f72a",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "",
+      "ExpectedRedisKey": "0011223344556677:update",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.8054,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868749}",
+            "0011223344556677:update": "{\"macno\":\"0011223344556677\",\"flag\":3,\"status\":7,\"ctime\":1796868749}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.2983,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868749}",
+            "0011223344556677:update": "{\"ctime\":1796868749,\"flag\":3,\"macno\":\"0011223344556677\",\"status\":7}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C6 床垫模式",
+      "InputHex": "3aa3000000060011223344556677003209c60102090405060708090a0b0c2600000000000000000000000000000000000000000000000000000000000000000000002591",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "/api/device/notify/type/mode_matt",
+      "ExpectedRedisKey": "0011223344556677:09C6",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.6175,
+          "RedisChanges": {
+            "0011223344556677:09C6": "{\"ctime\":1796868750,\"data\":{\"macno\":\"0011223344556677\",\"status\":9,\"remote_start\":\"0\",\"remote_close\":\"0\",\"mattress_flag\":[\"0\",\"1\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\"],\"s_min\":4,\"s_sec\":5,\"mattress\":{\"top_left\":{\"flag\":6,\"hour\":7,\"min\":8,\"sec\":9,\"set_hour\":10,\"set_min\":11,\"set_temp\":12,\"temp\":38},\"lower_left\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"top_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"lower_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0}},\"sj_hour\":0,\"sj_min\":0,\"sj_sec\":0}}",
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868750}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/mode_matt",
+              "Body": "macno=0011223344556677\u0026status=9\u0026remote_start=0\u0026remote_close=0\u0026mattress_flag%5B0%5D=0\u0026mattress_flag%5B1%5D=1\u0026mattress_flag%5B2%5D=0\u0026mattress_flag%5B3%5D=0\u0026mattress_flag%5B4%5D=0\u0026mattress_flag%5B5%5D=0\u0026mattress_flag%5B6%5D=0\u0026mattress_flag%5B7%5D=0\u0026s_min=4\u0026s_sec=5\u0026mattress%5Btop_left%5D%5Bflag%5D=6\u0026mattress%5Btop_left%5D%5Bhour%5D=7\u0026mattress%5Btop_left%5D%5Bmin%5D=8\u0026mattress%5Btop_left%5D%5Bsec%5D=9\u0026mattress%5Btop_left%5D%5Bset_hour%5D=10\u0026mattress%5Btop_left%5D%5Bset_min%5D=11\u0026mattress%5Btop_left%5D%5Bset_temp%5D=12\u0026mattress%5Btop_left%5D%5Btemp%5D=38\u0026mattress%5Blower_left%5D%5Bflag%5D=0\u0026mattress%5Blower_left%5D%5Bhour%5D=0\u0026mattress%5Blower_left%5D%5Bmin%5D=0\u0026mattress%5Blower_left%5D%5Bsec%5D=0\u0026mattress%5Blower_left%5D%5Bset_hour%5D=0\u0026mattress%5Blower_left%5D%5Bset_min%5D=0\u0026mattress%5Blower_left%5D%5Bset_temp%5D=0\u0026mattress%5Blower_left%5D%5Btemp%5D=0\u0026mattress%5Btop_right%5D%5Bflag%5D=0\u0026mattress%5Btop_right%5D%5Bhour%5D=0\u0026mattress%5Btop_right%5D%5Bmin%5D=0\u0026mattress%5Btop_right%5D%5Bsec%5D=0\u0026mattress%5Btop_right%5D%5Bset_hour%5D=0\u0026mattress%5Btop_right%5D%5Bset_min%5D=0\u0026mattress%5Btop_right%5D%5Bset_temp%5D=0\u0026mattress%5Btop_right%5D%5Btemp%5D=0\u0026mattress%5Blower_right%5D%5Bflag%5D=0\u0026mattress%5Blower_right%5D%5Bhour%5D=0\u0026mattress%5Blower_right%5D%5Bmin%5D=0\u0026mattress%5Blower_right%5D%5Bsec%5D=0\u0026mattress%5Blower_right%5D%5Bset_hour%5D=0\u0026mattress%5Blower_right%5D%5Bset_min%5D=0\u0026mattress%5Blower_right%5D%5Bset_temp%5D=0\u0026mattress%5Blower_right%5D%5Btemp%5D=0\u0026sj_hour=0\u0026sj_min=0\u0026sj_sec=0"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.331,
+          "RedisChanges": {
+            "0011223344556677:09C6": "{\"ctime\":1796868750,\"data\":{\"macno\":\"0011223344556677\",\"mattress\":{\"lower_left\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"lower_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0},\"top_left\":{\"flag\":6,\"hour\":7,\"min\":8,\"sec\":9,\"set_hour\":10,\"set_min\":11,\"set_temp\":12,\"temp\":38},\"top_right\":{\"flag\":0,\"hour\":0,\"min\":0,\"sec\":0,\"set_hour\":0,\"set_min\":0,\"set_temp\":0,\"temp\":0}},\"mattress_flag\":[\"0\",\"1\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\"],\"remote_close\":\"0\",\"remote_start\":\"0\",\"s_min\":4,\"s_sec\":5,\"sj_hour\":0,\"sj_min\":0,\"sj_sec\":0,\"status\":9}}",
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868750}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/api/device/notify/type/mode_matt",
+              "Body": "macno=0011223344556677\u0026mattress%5Blower_left%5D%5Bflag%5D=0\u0026mattress%5Blower_left%5D%5Bhour%5D=0\u0026mattress%5Blower_left%5D%5Bmin%5D=0\u0026mattress%5Blower_left%5D%5Bsec%5D=0\u0026mattress%5Blower_left%5D%5Bset_hour%5D=0\u0026mattress%5Blower_left%5D%5Bset_min%5D=0\u0026mattress%5Blower_left%5D%5Bset_temp%5D=0\u0026mattress%5Blower_left%5D%5Btemp%5D=0\u0026mattress%5Blower_right%5D%5Bflag%5D=0\u0026mattress%5Blower_right%5D%5Bhour%5D=0\u0026mattress%5Blower_right%5D%5Bmin%5D=0\u0026mattress%5Blower_right%5D%5Bsec%5D=0\u0026mattress%5Blower_right%5D%5Bset_hour%5D=0\u0026mattress%5Blower_right%5D%5Bset_min%5D=0\u0026mattress%5Blower_right%5D%5Bset_temp%5D=0\u0026mattress%5Blower_right%5D%5Btemp%5D=0\u0026mattress%5Btop_left%5D%5Bflag%5D=6\u0026mattress%5Btop_left%5D%5Bhour%5D=7\u0026mattress%5Btop_left%5D%5Bmin%5D=8\u0026mattress%5Btop_left%5D%5Bsec%5D=9\u0026mattress%5Btop_left%5D%5Bset_hour%5D=10\u0026mattress%5Btop_left%5D%5Bset_min%5D=11\u0026mattress%5Btop_left%5D%5Bset_temp%5D=12\u0026mattress%5Btop_left%5D%5Btemp%5D=38\u0026mattress%5Btop_right%5D%5Bflag%5D=0\u0026mattress%5Btop_right%5D%5Bhour%5D=0\u0026mattress%5Btop_right%5D%5Bmin%5D=0\u0026mattress%5Btop_right%5D%5Bsec%5D=0\u0026mattress%5Btop_right%5D%5Bset_hour%5D=0\u0026mattress%5Btop_right%5D%5Bset_min%5D=0\u0026mattress%5Btop_right%5D%5Bset_temp%5D=0\u0026mattress%5Btop_right%5D%5Btemp%5D=0\u0026mattress_flag%5B0%5D=0\u0026mattress_flag%5B1%5D=1\u0026mattress_flag%5B2%5D=0\u0026mattress_flag%5B3%5D=0\u0026mattress_flag%5B4%5D=0\u0026mattress_flag%5B5%5D=0\u0026mattress_flag%5B6%5D=0\u0026mattress_flag%5B7%5D=0\u0026remote_close=0\u0026remote_start=0\u0026s_min=4\u0026s_sec=5\u0026sj_hour=0\u0026sj_min=0\u0026sj_sec=0\u0026status=9"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C8 高德定位",
+      "InputHex": "3aa3000000060011223344556677001f09c80132322e35343331000000000000003131342e30353739000000000000b88a",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "",
+      "ExpectedRedisKey": "0011223344556677:09C8",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.4701,
+          "RedisChanges": {
+            "0011223344556677:09C8": "{\"ctime\":1796868751,\"data\":{\"macno\":\"0011223344556677\",\"status\":1,\"lat\":\"22.5431\",\"lng\":\"114.0579\"}}",
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868751}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.1901,
+          "RedisChanges": {
+            "0011223344556677:09C8": "{\"ctime\":1796868751,\"data\":{\"lat\":\"22.5431\",\"lng\":\"114.0579\",\"macno\":\"0011223344556677\",\"status\":1}}",
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868751}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09CB 处方回执",
+      "InputHex": "3aa3000000060011223344556677000409cb010738e9",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "",
+      "ExpectedRedisKey": "0011223344556677:09CB",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.5503,
+          "RedisChanges": {
+            "0011223344556677:09CB": "{\"ctime\":1796868752,\"data\":{\"macno\":\"0011223344556677\",\"result\":1,\"prescription_no\":7}}",
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868752}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.4401,
+          "RedisChanges": {
+            "0011223344556677:09CB": "{\"ctime\":1796868752,\"data\":{\"macno\":\"0011223344556677\",\"prescription_no\":7,\"result\":1}}",
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868752}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "088A 电源上报",
+      "InputHex": "3aa30000000600112233445566770005088a050102ffa6",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "",
+      "ExpectedRedisKey": "0011223344556677:088A",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.6362,
+          "RedisChanges": {
+            "0011223344556677:088A": "{\"ctime\":1796868753,\"data\":{\"macno\":\"0011223344556677\",\"ctime\":1796868753,\"sysnum\":5,\"times\":258}}",
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868753}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.1934,
+          "RedisChanges": {
+            "0011223344556677:088A": "{\"ctime\":1796868753,\"data\":{\"ctime\":1796868753,\"macno\":\"0011223344556677\",\"sysnum\":5,\"times\":258}}",
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868753}"
+          },
+          "NewCallbacks": [],
+          "Checks": null
+        }
+      ],
+      "Differences": null
+    },
+    {
+      "Name": "09C0 布尔 sign 兼容性",
+      "InputHex": "3aa3000000060011223344556677000e09c00100010000303900010932003f31",
+      "ExpectedReplyHex": "",
+      "ExpectedCallback": "/dynamic/start",
+      "ExpectedRedisKey": "",
+      "ExpectedDeletedKey": "",
+      "Observations": [
+        {
+          "Target": "PHP-local",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.7544,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"172.19.0.1\",\"port\":45323,\"lastbeat\":1796868754}",
+            "0011223344556677:start": "{\"sign\":true,\"url\":\"http://fixture-http:28581/dynamic/start\"}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/dynamic/start",
+              "Body": "code=1\u0026msg=%E8%AE%BE%E5%A4%87%E6%89%A7%E8%A1%8C%E6%88%90%E5%8A%9F\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bsysnum%5D=12345\u0026data%5Bmacnum%5D=67890\u0026data%5Bstatus%5D=1\u0026data%5Bctime%5D=1796868754\u0026data%5Bsign%5D=1\u0026data%5Bmactype%5D=start"
+            }
+          ],
+          "Checks": null
+        },
+        {
+          "Target": "Go-linux",
+          "UDPResult": "timeout",
+          "ReplyHex": "",
+          "ReplyMS": 450.5285,
+          "RedisChanges": {
+            "0011223344556677:COM": "{\"ip\":\"192.168.18.187\",\"port\":54103,\"lastbeat\":1796868754}",
+            "0011223344556677:start": "{\"sign\":true,\"url\":\"http://fixture-http:28581/dynamic/start\"}"
+          },
+          "NewCallbacks": [
+            {
+              "Method": "POST",
+              "Path": "/dynamic/start",
+              "Body": "code=1\u0026data%5Bctime%5D=1796868754\u0026data%5Bmacno%5D=0011223344556677\u0026data%5Bmacnum%5D=67890\u0026data%5Bmactype%5D=start\u0026data%5Bsign%5D=true\u0026data%5Bstatus%5D=1\u0026data%5Bsysnum%5D=12345\u0026msg=%E8%AE%BE%E5%A4%87%E6%89%A7%E8%A1%8C%E6%88%90%E5%8A%9F"
+            }
+          ],
+          "Checks": null
+        }
+      ],
+      "Differences": [
+        "HTTP 回调"
+      ]
+    }
+  ],
+  "Load": [
+    {
+      "Target": "PHP-local",
+      "Workload": "basic_heartbeat",
+      "Concurrency": 1,
+      "Requested": 200,
+      "Valid": 200,
+      "Timeouts": 0,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 8,
+      "ExpectedCallbacks": 0,
+      "WallSeconds": 0.73721,
+      "RequestRate": 271.2931186500454,
+      "ValidRate": 271.2931186500454,
+      "P50MS": 3.2655,
+      "P95MS": 4.4049,
+      "P99MS": 16.5068,
+      "MaxMS": 17.3778,
+      "ErrorSamples": null
+    },
+    {
+      "Target": "Go-linux",
+      "Workload": "basic_heartbeat",
+      "Concurrency": 1,
+      "Requested": 200,
+      "Valid": 200,
+      "Timeouts": 0,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 8,
+      "ExpectedCallbacks": 0,
+      "WallSeconds": 2.2951461,
+      "RequestRate": 87.14042212824708,
+      "ValidRate": 87.14042212824708,
+      "P50MS": 9.8819,
+      "P95MS": 28.5883,
+      "P99MS": 37.4979,
+      "MaxMS": 54.211,
+      "ErrorSamples": null
+    },
+    {
+      "Target": "PHP-local",
+      "Workload": "basic_heartbeat",
+      "Concurrency": 8,
+      "Requested": 1000,
+      "Valid": 1000,
+      "Timeouts": 0,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 8,
+      "ExpectedCallbacks": 0,
+      "WallSeconds": 2.4411324,
+      "RequestRate": 409.6459495601304,
+      "ValidRate": 409.6459495601304,
+      "P50MS": 17.111,
+      "P95MS": 30.7619,
+      "P99MS": 34.0498,
+      "MaxMS": 38.0173,
+      "ErrorSamples": null
+    },
+    {
+      "Target": "Go-linux",
+      "Workload": "basic_heartbeat",
+      "Concurrency": 8,
+      "Requested": 1000,
+      "Valid": 998,
+      "Timeouts": 2,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 8,
+      "ExpectedCallbacks": 0,
+      "WallSeconds": 1.4962804,
+      "RequestRate": 668.32393179781,
+      "ValidRate": 666.9872839342145,
+      "P50MS": 6.1321,
+      "P95MS": 31.3479,
+      "P99MS": 43.7899,
+      "MaxMS": 79.3543,
+      "ErrorSamples": [
+        "read udp4 198.18.0.1:64048-\u003e192.168.11.163:27518: i/o timeout",
+        "read udp4 198.18.0.1:64049-\u003e192.168.11.163:27518: i/o timeout"
+      ]
+    },
+    {
+      "Target": "PHP-local",
+      "Workload": "basic_heartbeat",
+      "Concurrency": 32,
+      "Requested": 3000,
+      "Valid": 3000,
+      "Timeouts": 0,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 8,
+      "ExpectedCallbacks": 0,
+      "WallSeconds": 8.3095236,
+      "RequestRate": 361.0315277280156,
+      "ValidRate": 361.0315277280156,
+      "P50MS": 83.091,
+      "P95MS": 123.308,
+      "P99MS": 148.9042,
+      "MaxMS": 172.9002,
+      "ErrorSamples": null
+    },
+    {
+      "Target": "Go-linux",
+      "Workload": "basic_heartbeat",
+      "Concurrency": 32,
+      "Requested": 3000,
+      "Valid": 3000,
+      "Timeouts": 0,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 8,
+      "ExpectedCallbacks": 0,
+      "WallSeconds": 1.2498586,
+      "RequestRate": 2400.2715187141966,
+      "ValidRate": 2400.2715187141966,
+      "P50MS": 11.0887,
+      "P95MS": 25.1568,
+      "P99MS": 45.3093,
+      "MaxMS": 54.7902,
+      "ErrorSamples": null
+    },
+    {
+      "Target": "PHP-local",
+      "Workload": "extended_heartbeat",
+      "Concurrency": 16,
+      "Requested": 1000,
+      "Valid": 1000,
+      "Timeouts": 0,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 1008,
+      "ExpectedCallbacks": 1000,
+      "WallSeconds": 3.2203772,
+      "RequestRate": 310.52263070301206,
+      "ValidRate": 310.52263070301206,
+      "P50MS": 49.1359,
+      "P95MS": 65.9187,
+      "P99MS": 75.0295,
+      "MaxMS": 78.012,
+      "ErrorSamples": null
+    },
+    {
+      "Target": "Go-linux",
+      "Workload": "extended_heartbeat",
+      "Concurrency": 16,
+      "Requested": 1000,
+      "Valid": 1000,
+      "Timeouts": 0,
+      "OtherErrors": 0,
+      "InvalidReplies": 0,
+      "CallbacksBefore": 8,
+      "CallbacksByDeadline": 1008,
+      "ExpectedCallbacks": 1000,
+      "WallSeconds": 0.7439973,
+      "RequestRate": 1344.0908992546076,
+      "ValidRate": 1344.0908992546076,
+      "P50MS": 9.7566,
+      "P95MS": 19.5001,
+      "P99MS": 59.1727,
+      "MaxMS": 66.962,
+      "ErrorSamples": null
+    }
+  ]
+}

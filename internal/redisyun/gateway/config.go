@@ -1,0 +1,281 @@
+// 本文件负责加载 redisyun 服务的运行配置。
+package gateway
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"gateway-szld/internal/redisclient"
+
+	"github.com/joho/godotenv"
+)
+
+// Config 保存 redisyun UDP 网关的所有运行时配置。
+type Config struct {
+	// UDPAddr 是设备上报与下行回包共用的 IPv4 监听地址。
+	UDPAddr string
+
+	// 本地开发用的中转监听配置（生产环境由新网关直接替换，通常不启用）。
+	// 显式配置来源白名单后，即使名单中的地址全部无效，也不会启用默认本地来源规则。
+	RelayHost     string   // 非空时启用中转，并参与默认监听地址的选择。
+	RelayBind     string   // 中转 socket 的本地监听 IP。
+	RelayPort     int      // 中转 socket 的本地端口。
+	RelayAllowIPs []string // 发送中转请求的来源 IP 列表。
+	RelaySecret   string   // 非空时校验中转请求中的共享密钥。
+
+	// 分片并发配置：按 macno 哈希分片，保障同设备包入队顺序。
+	Shards         int // REDISYUN_SHARDS，每个分片对应一个 UDP worker。
+	ShardQueueSize int // 单个分片的等待队列容量。
+
+	// Redis 双库连接配置：DB 0（默认无前缀）和 DB 12（默认前缀 gdnjzncdxt_）。
+	MainRedis    redisclient.RedisConfig // 保存设备地址、机型、上报结果和交易回调的客户端配置。
+	DeviceRedis  redisclient.RedisConfig // 查询控制心跳回包状态的客户端配置，拥有独立连接池。
+	DevicePrefix string                  // 状态库键名前缀，后接设备机号。
+	RedisTimeout time.Duration           // 单次 Redis 操作共享其调用方的剩余上下文期限。
+
+	// 异步 HTTP 回调配置。
+	// 设置 CallbackURL 后，选中的固定域名保留原路径并舍弃原查询参数，另一个固定域名跳过投递。
+	CallbackURL            string        // 可选的测试回调基地址。
+	CallbackHost           string        // 开启改写时选用的原始回调域名。
+	CallbackDialTimeout    time.Duration // 建立 TCP 连接的超时。
+	CallbackRequestTimeout time.Duration // HTTP 请求的总超时，含读取响应体。
+	CriticalQueueSize      int           // 固定高优回调的等待队列容量。
+	CriticalWorkers        int           // 固定高优回调的 worker 数。
+	DynamicMaxInFlight     int           // 动态交易回调共享的 worker 数。
+	DynamicMaxQueued       int           // 动态共享队列容量，同时用作单目标待处理任务配额。
+	HeartbeatQueueSize     int           // CBD 和 GZH 各自的心跳队列容量。
+	HeartbeatWorkers       int           // CBD 和 GZH 各自的心跳 worker 数。
+	LocalLoopbackHosts     []string      // 访问端口 80 时直连本机的目标域名或 IP。
+
+	// 日志与调试行为。
+	LogLevel          slog.Level    // 输出到标准错误与日志文件的最低日志级别。
+	LogDir            string        // 按日期滚动的日志文件目录，默认 internal/redisyun/log；留空则仅输出到标准错误。
+	LogRetentionDays  int           // 日志文件最多保留天数（默认 15 天，0 表示不自动清理）。
+	EchoUnknownPacket bool          // 是否向非设备包返回 Received: 回显。
+	ShutdownTimeout   time.Duration // UDP 分片与 HTTP 回调共用的排空期限。
+}
+
+// DefaultLocalLoopbackHosts 是需要强制直连 127.0.0.1:80 的本机公网域名/IP。
+var DefaultLocalLoopbackHosts = []string{
+	"cbd.cbdjj.com",
+	"gzh.cbdjj.com",
+	"cbd.rdhkj.com",
+	"47.107.102.243",
+}
+
+// LoadConfig 从环境变量与可选 .env 文件读取 redisyun 配置。
+// COMPAT: PHP gfun.php:5-6,13-14 仅从 getenv 读取 REDIS_HOST/REDIS_PORT/REDIS_PASSWORD；
+// Go 额外支持 .env 文件以及历史拼写 REDIS_PROT / REDIS_PASSWD，进程环境变量优先于 .env 文件。
+func LoadConfig(envFile string) (Config, error) {
+	values, err := godotenv.Read(envFile)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Config{}, fmt.Errorf("读取配置文件 %q 失败: %w", envFile, err)
+	}
+
+	host := strings.TrimSpace(lookupSetting(values, "127.0.0.1", "REDIS_HOST"))
+	if host == "" {
+		return Config{}, errors.New("REDIS_HOST 不能为空")
+	}
+	port, err := parsePort(lookupSetting(values, "6379", "REDIS_PORT", "REDIS_PROT"), "REDIS_PORT")
+	if err != nil {
+		return Config{}, err
+	}
+	password := lookupSetting(values, "ld12345", "REDIS_PASSWORD", "REDIS_PASSWD")
+
+	mainDB, err := parseNonNegInt(lookupSetting(values, "0", "REDISYUN_MAIN_DB"), "REDISYUN_MAIN_DB")
+	if err != nil {
+		return Config{}, err
+	}
+	deviceDB, err := parseNonNegInt(lookupSetting(values, "12", "REDISYUN_DEVICE_DB"), "REDISYUN_DEVICE_DB")
+	if err != nil {
+		return Config{}, err
+	}
+	poolSize, err := parsePositiveInt(lookupSetting(values, "64", "REDISYUN_REDIS_POOL_SIZE"), "REDISYUN_REDIS_POOL_SIZE")
+	if err != nil {
+		return Config{}, err
+	}
+
+	// 业务库和状态库共用连接参数，但各自创建客户端和连接池。
+	redisAddr := net.JoinHostPort(host, strconv.Itoa(port))
+	baseRedis := redisclient.RedisConfig{
+		Addr:         redisAddr,
+		Password:     password,
+		PoolSize:     poolSize,
+		MinIdleConns: min(16, poolSize),
+		DialTimeout:  2 * time.Second,
+		ReadTimeout:  2 * time.Second,
+		WriteTimeout: 2 * time.Second,
+	}
+	mainRedis := baseRedis
+	mainRedis.DB = mainDB
+	deviceRedis := baseRedis
+	deviceRedis.DB = deviceDB
+
+	udpAddr := strings.TrimSpace(lookupSetting(values, "0.0.0.0:7518", "REDISYUN_UDP_ADDR"))
+	if udpAddr == "" {
+		return Config{}, errors.New("REDISYUN_UDP_ADDR 不能为空")
+	}
+
+	shards, err := parsePositiveInt(lookupSetting(values, "32", "REDISYUN_SHARDS"), "REDISYUN_SHARDS")
+	if err != nil {
+		return Config{}, err
+	}
+	shardQueueSize, err := parsePositiveInt(lookupSetting(values, "256", "REDISYUN_SHARD_QUEUE_SIZE"), "REDISYUN_SHARD_QUEUE_SIZE")
+	if err != nil {
+		return Config{}, err
+	}
+
+	relayHost := strings.TrimSpace(lookupSetting(values, "", "DEVICE_RELAY_HOST"))
+	relayPort, err := parsePort(lookupSetting(values, "7519", "DEVICE_RELAY_PORT"), "DEVICE_RELAY_PORT")
+	if err != nil {
+		return Config{}, err
+	}
+	relayBind := strings.TrimSpace(lookupSetting(values, "", "DEVICE_RELAY_BIND"))
+	if relayBind == "" && relayHost != "" {
+		if relayHost == "127.0.0.1" || relayHost == "localhost" {
+			relayBind = "127.0.0.1"
+		} else {
+			relayBind = "0.0.0.0"
+		}
+	}
+	relayAllowIPs := splitCSV(lookupSetting(values, "", "DEVICE_RELAY_ALLOW_IPS"))
+	relaySecret := lookupSetting(values, "", "DEVICE_RELAY_SECRET")
+
+	logLevel := slog.LevelInfo
+	if rawLevel := strings.TrimSpace(lookupSetting(values, "", "REDISYUN_LOG_LEVEL", "LOG_LEVEL")); rawLevel != "" {
+		if err := logLevel.UnmarshalText([]byte(rawLevel)); err != nil {
+			return Config{}, fmt.Errorf("无效的日志级别 %q: %w", rawLevel, err)
+		}
+	}
+
+	// COMPAT: PHP redisreal.php:139-147 无条件回显 "Received:" . $data；
+	// Go 默认仅在 DEBUG 级别或 SZLD_ENV=development 时开启，正式环境（INFO）默认关闭，可通过 REDISYUN_ECHO_UNKNOWN=true 恢复。
+	defaultEcho := logLevel <= slog.LevelDebug || strings.EqualFold(strings.TrimSpace(lookupSetting(values, "", "SZLD_ENV")), "development")
+	echoUnknown := defaultEcho
+	if rawEcho := strings.TrimSpace(lookupSetting(values, "", "REDISYUN_ECHO_UNKNOWN")); rawEcho != "" {
+		parsed, err := strconv.ParseBool(rawEcho)
+		if err != nil {
+			return Config{}, fmt.Errorf("REDISYUN_ECHO_UNKNOWN 无效: %w", err)
+		}
+		echoUnknown = parsed
+	}
+
+	criticalQueue, err := parsePositiveInt(lookupSetting(values, "2048", "REDISYUN_CRITICAL_QUEUE_SIZE"), "REDISYUN_CRITICAL_QUEUE_SIZE")
+	if err != nil {
+		return Config{}, err
+	}
+	criticalWorkers, err := parsePositiveInt(lookupSetting(values, "16", "REDISYUN_CRITICAL_WORKERS"), "REDISYUN_CRITICAL_WORKERS")
+	if err != nil {
+		return Config{}, err
+	}
+	heartbeatQueue, err := parsePositiveInt(lookupSetting(values, "4096", "REDISYUN_HEARTBEAT_QUEUE_SIZE"), "REDISYUN_HEARTBEAT_QUEUE_SIZE")
+	if err != nil {
+		return Config{}, err
+	}
+	heartbeatWorkers, err := parsePositiveInt(lookupSetting(values, "16", "REDISYUN_HEARTBEAT_WORKERS"), "REDISYUN_HEARTBEAT_WORKERS")
+	if err != nil {
+		return Config{}, err
+	}
+
+	logDir := strings.TrimSpace(lookupSetting(values, "internal/redisyun/log", "REDISYUN_LOG_DIR"))
+	logRetentionDays, err := parseNonNegInt(lookupSetting(values, "15", "REDISYUN_LOG_RETENTION_DAYS"), "REDISYUN_LOG_RETENTION_DAYS")
+	if err != nil {
+		return Config{}, err
+	}
+
+	// Redis 操作、回调请求和关停的时限由此处统一设置，未暴露为环境变量。
+	// 动态 09C0 通道的容量与 worker 数从固定高优通道的配置推导。
+	cfg := Config{
+		UDPAddr:                udpAddr,
+		RelayHost:              relayHost,
+		RelayBind:              relayBind,
+		RelayPort:              relayPort,
+		RelayAllowIPs:          relayAllowIPs,
+		RelaySecret:            relaySecret,
+		Shards:                 shards,
+		ShardQueueSize:         shardQueueSize,
+		MainRedis:              mainRedis,
+		DeviceRedis:            deviceRedis,
+		DevicePrefix:           lookupSetting(values, "gdnjzncdxt_", "REDISYUN_DEVICE_PREFIX"),
+		RedisTimeout:           2 * time.Second,
+		CallbackURL:            strings.TrimSpace(lookupSetting(values, "", "DEVICE_CALLBACK_URL")),
+		CallbackHost:           strings.TrimSpace(lookupSetting(values, "cbd.cbdjj.com", "DEVICE_CALLBACK_HOST")),
+		CallbackDialTimeout:    5 * time.Second,
+		CallbackRequestTimeout: 8 * time.Second,
+		CriticalQueueSize:      criticalQueue,
+		CriticalWorkers:        criticalWorkers,
+		DynamicMaxInFlight:     max(2, criticalWorkers/2),
+		DynamicMaxQueued:       max(64, criticalQueue/4),
+		HeartbeatQueueSize:     heartbeatQueue,
+		HeartbeatWorkers:       heartbeatWorkers,
+		LocalLoopbackHosts:     append([]string(nil), DefaultLocalLoopbackHosts...),
+		LogLevel:               logLevel,
+		LogDir:                 logDir,
+		LogRetentionDays:       logRetentionDays,
+		EchoUnknownPacket:      echoUnknown,
+		ShutdownTimeout:        10 * time.Second,
+	}
+	return cfg, nil
+}
+
+// lookupSetting 先检查进程环境，再读取配置文件。同一来源优先使用靠前的键名。
+// 显式的空值也会覆盖文件，可用于清除 Redis 密码或关闭回调改写。
+func lookupSetting(values map[string]string, fallback string, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := os.LookupEnv(key); ok {
+			return value
+		}
+	}
+	for _, key := range keys {
+		if value, ok := values[key]; ok {
+			return value
+		}
+	}
+	return fallback
+}
+
+func parsePort(raw, name string) (int, error) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 1 || v > 65535 {
+		return 0, fmt.Errorf("%s 必须是 1 到 65535 之间的整数", name)
+	}
+	return v, nil
+}
+
+func parsePositiveInt(raw, name string) (int, error) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 1 {
+		return 0, fmt.Errorf("%s 必须是正整数", name)
+	}
+	return v, nil
+}
+
+func parseNonNegInt(raw, name string) (int, error) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("%s 必须是非负整数", name)
+	}
+	return v, nil
+}
+
+// splitCSV 解析逗号分隔的设置并丢弃空项，调用方负责校验每项的含义。
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}

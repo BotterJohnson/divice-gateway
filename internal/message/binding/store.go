@@ -92,16 +92,20 @@ func (s *Store) releaseTerminal(ctx context.Context, fd uint64) (string, error) 
 
 // Lookup 查找设备的连接编号。缺少记录时 found 为 false，无效记录的连接编号为零。
 func (s *Store) Lookup(ctx context.Context, udid string) (fd uint64, found bool, err error) {
+	start := time.Now()
 	lookup, cancel := context.WithTimeout(ctx, redisTimeout)
 	value, err := s.redis.Get(lookup, udid)
 	cancel()
 	if errors.Is(err, redis.Nil) {
+		s.logs.DebugContext(ctx, "redis.route_lookup", "udid", udid, "found", false, "cost", time.Since(start))
 		return 0, false, nil
 	}
 	if err != nil {
 		return 0, false, err
 	}
-	return bindingFD(value), true, nil
+	fd = bindingFD(value)
+	s.logs.DebugContext(ctx, "redis.route_lookup", "udid", udid, "found", true, "fd", fd, "cost", time.Since(start))
+	return fd, true, nil
 }
 
 // bindingFD 接受 Redis 中保存的正整数 fd，也兼容旧记录里的十进制字符串。

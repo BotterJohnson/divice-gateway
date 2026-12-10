@@ -21,9 +21,16 @@ func NewLimiter(logger *slog.Logger) *Limiter {
 	return &Limiter{Logger: logger, last: make(map[string]time.Time)}
 }
 
-// logLimited 对高频错误按事件名限频，保留每次输出对应的连接或数据包上下文。
+// Limited 对高频错误按事件名限频，保留每次输出对应的连接或数据包上下文。
 func (l *Limiter) Limited(level slog.Level, event string, attrs ...any) {
-	ctx := context.Background()
+	l.LimitedContext(context.Background(), level, event, attrs...)
+}
+
+// LimitedContext 在按事件名限频的同时透传 ctx（用于自动附带 trace_id）。
+func (l *Limiter) LimitedContext(ctx context.Context, level slog.Level, event string, attrs ...any) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !l.Logger.Enabled(ctx, level) {
 		return
 	}
