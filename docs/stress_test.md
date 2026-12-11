@@ -1,5 +1,8 @@
 # 实际压测
 
+> **（弃用）** 本文件是 2026-12-09 一次 `BenchmarkGatewayConcurrentThroughput` 的 GoLand 控制台原始输出，含 GOROOT/dlv 调试器路径等无关信息，无分析结论。
+> 同一组数据已在 [消息网关性能压测对比报告](message-gateway-benchmark-2026-12-09.md) 中正式整理并附瓶颈分析，请以该报告为准。本文件仅作原始记录留存，不再维护。
+
 GOROOT=D:\Golang #gosetup
 GOPATH=C:\Users\wongt\go #gosetup
 D:\Golang\bin\go.exe test -c -o C:\Users\wongt\AppData\Local\JetBrains\GoLand2026.3\tmp\GoLand\___1gateway_szld_internal_message_test__BenchmarkGatewayConcurrentThroughput.test.exe -gcflags "all=-N -l" gateway-szld/internal/message/test #gosetup

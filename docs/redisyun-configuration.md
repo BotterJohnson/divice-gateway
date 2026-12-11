@@ -37,20 +37,23 @@ go run ./cmd/redisyun
 | `REDISYUN_MAIN_DB` | `0` | 主业务库，保存设备 UDP 地址、机型、交易回调配置和上报结果。 |
 | `REDISYUN_DEVICE_DB` | `12` | 设备状态库，影响心跳回包的 `enable`、`disable` 和 `hidden` 状态。 |
 | `REDISYUN_DEVICE_PREFIX` | `gdnjzncdxt_` | 状态键前缀，后接机号，例如 `gdnjzncdxt_0011223344556677`。 |
-| `REDISYUN_REDIS_POOL_SIZE` | `64` | 每个 go-redis 客户端的基础连接池大小，须为正整数。主业务库和设备状态库分别创建连接池。 |
+| `REDISYUN_REDIS_POOL_SIZE` | `128` | 每个 go-redis 客户端的基础连接池大小，须为正整数。主业务库和设备状态库分别创建连接池。 |
 
-`REDISYUN_REDIS_POOL_SIZE=64` 会为两个池分别设置 `PoolSize=64`。每池的 `MinIdleConns` 是 `min(16, PoolSize)`，默认各为 16；若改为 `8`，每池最小空闲目标随之改为 8。代码未设置 go-redis 的 `MaxActiveConns`，因此基础池大小不能用来推导 Redis 的硬连接数上限。连接、读、写超时各为 2 秒，存储层另给每次 Redis 操作设置 2 秒上下文期限。单帧若执行多次 Redis 操作，各操作分别申请期限。空闲连接目标和这些超时目前由代码决定。
+`REDISYUN_REDIS_POOL_SIZE=128` 会为两个池分别设置 `PoolSize=128`。每池的 `MinIdleConns` 是 `min(16, PoolSize)`，默认各为 16；若改为 `8`，每池最小空闲目标随之改为 8。代码未设置 go-redis 的 `MaxActiveConns`，因此基础池大小不能用来推导 Redis 的硬连接数上限。连接、读、写超时各为 1 秒，存储层另给每次 Redis 操作设置 500 毫秒上下文期限，并为主库（DB 0）和设备状态库（DB 12）分别配备独立熔断器与本地影子缓存（连续实例级故障 5 次打开熔断、3 秒冷却半开探测）。
 
-启动时程序探测两个逻辑库。两库探活成功会记录 `Redis 双库连接成功`。遇到连接或认证故障，程序记录警告并继续启动 UDP 监听；设备状态查询失败时，心跳采用默认状态应答。设备状态键缺失与 Redis 请求出错分别计数。
+启动时程序探测两个逻辑库。两库探活成功会记录 `Redis 双库连接成功`。遇到连接或认证故障，程序记录警告并继续启动 UDP 监听；熔断或短暂故障时，`mtype` 与设备状态优先回退到本地影子缓存（30 分钟有效、确认删键即失效），未命中时心跳采用默认状态应答。设备状态键缺失与 Redis 请求出错分别计数。
 
 ### UDP、回显和中转
 
 | 配置项 | 程序默认值 | 用途 |
 | --- | --- | --- |
 | `REDISYUN_UDP_ADDR` | `0.0.0.0:7518` | IPv4 主监听。设备上报、回包和中转下行共用它。 |
-| `REDISYUN_SHARDS` | `32` | 分片数，每个分片一个消费协程，同一机号按入队顺序处理。 |
-| `REDISYUN_SHARD_QUEUE_SIZE` | `256` | 单个分片的等待队列容量。满时丢弃该分片的新报文。 |
+| `REDISYUN_WORKERS` | `64` | 共享业务 worker 数；未设置时兼容回落到旧配置 `REDISYUN_SHARDS`。每台设备维护独立串行队列，跨设备并发执行。 |
+| `REDISYUN_MAX_PENDING_BYTES` | `134217728`（128 MiB） | 所有设备等待队列的全局估算内存上限（含任务开销）。达到 60% 触发软水位告警，达到上限时对收包施加背压等待而非直接丢包。 |
+| `REDISYUN_COALESCE_HEARTBEAT` | `true` | 是否合并同设备队尾相邻、同类型（基础/扩展区分）、同来源地址且 CRC/长度正常的 `0902` 心跳，不跨越其他事件。 |
 | `REDISYUN_LOG_LEVEL` | `INFO` | 日志阈值，兼容旧键 `LOG_LEVEL`。常用值为 `DEBUG`、`INFO`、`WARN`、`ERROR`。 |
+| `REDISYUN_LOG_DIR` | `internal/redisyun/log` | 按天滚动的日志文件目录，留空则仅输出到标准错误。 |
+| `REDISYUN_LOG_RETENTION_DAYS` | `15` | 日志文件最多保留天数，`0` 表示不自动清理。 |
 | `REDISYUN_ECHO_UNKNOWN` | 根据日志级别和环境推导 | 显式 `true` 时，非设备包收到 `Received:` 回显。显式 `false` 关闭。省略或留空时，`DEBUG` 或 `SZLD_ENV=development` 会开启。 |
 | `DEVICE_RELAY_HOST` | 空 | 非空启用中转。值为 `127.0.0.1` 或 `localhost` 时默认只绑定环回地址，其他非空值默认绑定 `0.0.0.0`。 |
 | `DEVICE_RELAY_BIND` | 根据 `DEVICE_RELAY_HOST` 推导 | 显式指定中转监听的本地 IPv4 地址。单独填写此项不会开启中转。 |
@@ -79,7 +82,7 @@ go run ./cmd/redisyun
 | --- | --- |
 | Redis 探活失败，服务仍显示已启动 | 确认实际配置文件位置、环境覆写、认证密码、逻辑库编号以及数据库是否可达。 |
 | 心跳正常，但状态与下游配置不同 | 检查设备状态库和键前缀。对照 Redis 中实际的机号键及 `enable`、`disable`、`hidden`。 |
-| `udp.shard_queue_full` | 区分是否集中在同一分片，排查前序报文是否阻塞于 Redis，再看分片数与队列容量。 |
+| `udp.queue_soft_watermark` / `udp.backpressure_wait` | 积压接近或触及 `REDISYUN_MAX_PENDING_BYTES`，优先排查 Redis 耗时（看是否触发 `redis.circuit_open`）与 `REDISYUN_WORKERS`。 |
 | `callback.*_queue_full` | 按事件和最终目标域名确认队列，核对回调 URL 改写后的归属，再检查下游响应时延。 |
 | `callback.post_failed` 或 `callback.http_status` | 前者查看 URL、连接和请求超时，后者查看下游 HTTP 错误码。 |
 | `redisyun.stopped` 中 `replies_sent` 高于客户端回包数 | 该计数表示数据已写给本地 UDP socket。结合客户端超时和网络数据定位差值。 |

@@ -65,29 +65,28 @@ func NewHandler(cfg Config, st *store.Store, cb *callback.Dispatcher, logger *sl
 // 帧头解析成功后先刷新 :COM，再区分 09 系列主动上报和其他下发指令的应答。
 func (h *Handler) HandlePacket(ctx context.Context, data []byte, remote *net.UDPAddr) [][]byte {
 	if !protocol.IsDeviceFrame(data) {
-		h.metrics.UnknownPackets.Add(1)
-		// COMPAT: PHP redisreal.php:139-147 对非设备帧无条件回显 "Received:" . $data；
-		// Go 为防止 UDP 反射放大，生产默认关闭（仅 DEBUG/development 或 REDISYUN_ECHO_UNKNOWN=true 开启）。
-		if h.cfg.EchoUnknownPacket {
-			h.metrics.UnknownEchoed.Add(1)
-			reply := make([]byte, 0, len("Received:")+len(data))
-			reply = append(reply, "Received:"...)
-			reply = append(reply, data...)
-			return [][]byte{reply}
-		}
-		return nil
+		return h.handleUnknownPacket(data)
 	}
 
 	hdr, err := protocol.ParseFrameHeader(data)
 	if err != nil {
-		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.header_invalid",
-			"len", len(data),
-			"remote", remoteString(remote),
-			"error", err,
-		)
+		h.HandleHeaderError(ctx, data, remote, err)
 		return nil
 	}
+	return h.HandleParsedPacket(ctx, data, remote, hdr)
+}
 
+// HandleHeaderError 记录收包侧帧头解析失败的报文，避免 worker 再次解析。
+func (h *Handler) HandleHeaderError(ctx context.Context, data []byte, remote *net.UDPAddr, err error) {
+	h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.header_invalid",
+		"len", len(data),
+		"remote", remoteString(remote),
+		"error", err,
+	)
+}
+
+// HandleParsedPacket 处理已由收包侧解析过帧头的设备报文，避免重复调用 ParseFrameHeader。
+func (h *Handler) HandleParsedPacket(ctx context.Context, data []byte, remote *net.UDPAddr, hdr protocol.FrameHeader) [][]byte {
 	// COMPAT: PHP redisreal.php:16-39 未对上行帧做 CRC16 或声明长度自检；
 	// Go 额外记录 CRCMismatches/LenMismatches 指标与日志，但保持不阻断业务处理。
 	if !hdr.CRCMatch {
@@ -133,6 +132,20 @@ func (h *Handler) HandlePacket(ctx context.Context, data []byte, remote *net.UDP
 		return h.handleActiveCmd(ctx, data, hdr, now)
 	}
 	h.handleDeviceResponse(ctx, data, hdr, now)
+	return nil
+}
+
+func (h *Handler) handleUnknownPacket(data []byte) [][]byte {
+	h.metrics.UnknownPackets.Add(1)
+	// COMPAT: PHP redisreal.php:139-147 对非设备帧无条件回显 "Received:" . $data；
+	// Go 为防止 UDP 反射放大，生产默认关闭（仅 DEBUG/development 或 REDISYUN_ECHO_UNKNOWN=true 开启）。
+	if h.cfg.EchoUnknownPacket {
+		h.metrics.UnknownEchoed.Add(1)
+		reply := make([]byte, 0, len("Received:")+len(data))
+		reply = append(reply, "Received:"...)
+		reply = append(reply, data...)
+		return [][]byte{reply}
+	}
 	return nil
 }
 

@@ -37,6 +37,9 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 
 	logs := logutil.NewLimiter(logger)
 	m := &metrics.Metrics{} // 维护 记录收包 等信息
+	if st != nil {
+		st.SetMetrics(m)
+	}
 	cb := callback.NewDispatcher(callback.Config{
 		CallbackURL:            cfg.CallbackURL,
 		CallbackHost:           cfg.CallbackHost,
@@ -62,13 +65,16 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		RelayPort:         cfg.RelayPort,
 		RelayAllowIPs:     cfg.RelayAllowIPs,
 		RelaySecret:       cfg.RelaySecret,
+		Workers:           cfg.Workers,
+		MaxPendingBytes:   cfg.MaxPendingBytes,
+		CoalesceHeartbeat: cfg.CoalesceHeartbeat,
 		Shards:            cfg.Shards,
 		ShardQueueSize:    cfg.ShardQueueSize,
 		EchoUnknownPacket: cfg.EchoUnknownPacket,
 		ShutdownTimeout:   cfg.ShutdownTimeout,
 	}, h, logger, logs, m, cb.Close) // 启动udp 并 传入参数
 	if err != nil {
-		cb.Close(context.Background())
+		_ = cb.Close(context.Background())
 		return nil, err
 	}
 	return srv, nil

@@ -24,6 +24,7 @@ type DailyFileWriter struct {
 	mu          sync.Mutex
 	currentDate string
 	file        *os.File
+	onClose     func() error // 由 SetupLogger 挂载，关闭文件前先排空并刷盘异步日志队列。
 }
 
 // NewDailyFileWriter 创建按日期滚动的日志文件写入器，并在启动时执行一次过期日志清理。
@@ -62,16 +63,30 @@ func (w *DailyFileWriter) Write(p []byte) (int, error) {
 	return w.file.Write(p)
 }
 
-// Close 关闭当前打开的日志文件。
+// Close 先排空关联的异步日志缓冲（若有），再关闭当前打开的日志文件。
 func (w *DailyFileWriter) Close() error {
+	w.mu.Lock()
+	fn := w.onClose
+	w.onClose = nil
+	w.mu.Unlock()
+
+	var drainErr error
+	if fn != nil {
+		// 必须在无锁状态下执行，以便异步写入器把剩余日志写进 DailyFileWriter.Write。
+		drainErr = fn()
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.file == nil {
-		return nil
+		return drainErr
 	}
-	err := w.file.Close()
+	closeErr := w.file.Close()
 	w.file = nil
-	return err
+	if drainErr != nil {
+		return drainErr
+	}
+	return closeErr
 }
 
 // CurrentFilePath 返回当前写入的日志文件路径。
@@ -150,7 +165,8 @@ func CleanupDailyLogs(dir, prefix string, retentionDays int, now time.Time) (int
 }
 
 // SetupLogger 统一初始化带列对齐和按天落盘的 slog.Logger（供 message 与 redisyun 共用）。
-// 若 dir 非空，日志同时写入 stderr 与 <dir>/<prefix>-YYYY-MM-DD.log，并在启动/跨天时自动清理超期日志。
+// 若 dir 非空，日志经异步批量缓冲同时写入 stderr 与 <dir>/<prefix>-YYYY-MM-DD.log，
+// 并在启动/跨天时自动清理超期日志；调用方退出前必须 defer daily.Close() 以排空缓冲。
 func SetupLogger(dir, prefix string, level slog.Level, retentionDays int) (*slog.Logger, *DailyFileWriter) {
 	var output io.Writer = os.Stderr
 	var daily *DailyFileWriter
@@ -160,7 +176,9 @@ func SetupLogger(dir, prefix string, level slog.Level, retentionDays int) (*slog
 			slog.Error("初始化按日期日志文件失败，将仅输出到标准错误", "log_dir", dir, "prefix", prefix, "error", err)
 		} else {
 			daily = w
-			output = io.MultiWriter(os.Stderr, w)
+			async := NewAsyncWriter(io.MultiWriter(os.Stderr, w), 0, 0, 0)
+			daily.onClose = async.Close
+			output = async
 		}
 	}
 	logger := slog.New(NewAlignedHandler(output, level))

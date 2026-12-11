@@ -9,6 +9,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// T0 TODO: 对redis中的键名优化，查键起来也太混乱了。
+
+// T1 TODO: 同链路下需要设置`SET :COM` → `SET _is_first_login` → `SET _mtype` ，那么其实是有3次redis rtt，
+// 优化方向： 做pipline 优化，或者一条lua原子命令，【减少3次网络 为1次网络io，延迟感下降】
+
 /*
 这个工具是用来做redis 操作的工具类
 */
@@ -66,6 +71,16 @@ func (r *RedisUtil) Set(ctx context.Context, key string, value any, expiration t
 // Get 读取字符串值，键不存在时返回 redis.Nil。
 func (r *RedisUtil) Get(ctx context.Context, key string) (string, error) {
 	return r.client.Get(ctx, key).Result()
+}
+
+// HSet 写入哈希字段，支持一次传入多组 field/value。
+func (r *RedisUtil) HSet(ctx context.Context, key string, values ...any) error {
+	return r.client.HSet(ctx, key, values...).Err()
+}
+
+// HGet 读取哈希字段值，键或字段不存在时返回 redis.Nil。
+func (r *RedisUtil) HGet(ctx context.Context, key, field string) (string, error) {
+	return r.client.HGet(ctx, key, field).Result()
 }
 
 // Del 删除指定键并返回实际删除的键数量。

@@ -261,11 +261,12 @@ func (d *Dispatcher) Enqueue(job Job) bool {
 }
 
 // Close 停止接收新回调并在 ctx 超时前排空已入队任务；超时则取消在途请求并等待 worker 退出。
-func (d *Dispatcher) Close(ctx context.Context) {
+// Close 停止接收新任务，并按 ctx 期限排空已入队回调；超时后取消在途请求并限时收尾，返回超时错误。
+func (d *Dispatcher) Close(ctx context.Context) error {
 	d.closeMu.Lock()
 	if d.closed {
 		d.closeMu.Unlock()
-		return
+		return nil
 	}
 	d.closed = true
 	close(d.criticalCh)
@@ -281,15 +282,22 @@ func (d *Dispatcher) Close(ctx context.Context) {
 		close(done)
 	}()
 
+	var drainErr error
 	select {
 	case <-done:
 	case <-ctx.Done():
-		d.logs.Limited(slog.LevelWarn, "callback.drain_timeout", "error", ctx.Err())
+		drainErr = ctx.Err()
+		d.logs.Limited(slog.LevelWarn, "callback.drain_timeout", "error", drainErr)
 		d.reqCancel()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			d.logs.Limited(slog.LevelWarn, "callback.drain_forced", "error", drainErr)
+		}
 	}
 	d.reqCancel()
 	d.client.CloseIdleConnections()
+	return drainErr
 }
 
 // runWorker 消费单个通道，关闭通道后继续处理已入队任务。
