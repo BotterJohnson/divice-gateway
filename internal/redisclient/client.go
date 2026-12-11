@@ -68,6 +68,16 @@ func (r *RedisUtil) Get(ctx context.Context, key string) (string, error) {
 	return r.client.Get(ctx, key).Result()
 }
 
+// HSet 写入哈希字段，支持一次传入多组 field/value。
+func (r *RedisUtil) HSet(ctx context.Context, key string, values ...any) error {
+	return r.client.HSet(ctx, key, values...).Err()
+}
+
+// HGet 读取哈希字段值，键或字段不存在时返回 redis.Nil。
+func (r *RedisUtil) HGet(ctx context.Context, key, field string) (string, error) {
+	return r.client.HGet(ctx, key, field).Result()
+}
+
 // Del 删除指定键并返回实际删除的键数量。
 func (r *RedisUtil) Del(ctx context.Context, keys ...string) (int64, error) {
 	return r.client.Del(ctx, keys...).Result()
