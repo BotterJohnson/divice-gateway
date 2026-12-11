@@ -1,5 +1,7 @@
 # Message 消息网关性能压测对比报告（PHP Swoole 1.9.6 vs Go gnet）
 
+> **（归档）** 这是 2026-12-09 的一次性迁移决策报告，记录当时 PHP Swoole 与 Go gnet 的吞吐对照及选型依据。测试数据为特定时点的快照，不随后续代码演进更新。当前 `message` 服务的运行与配置规范见 [消息网关业务对照](消息网关.md) 与 [开发规范](development.md)。
+
 > 测试日期：2026-12-09  
 > 对比对象：本仓库 `swooleyun/message/redisweb.php`（PHP 7.1.33 + Swoole 1.9.6） vs `D:\go-project\gateway-szld`（Go 1.27.4 + gnet）
 

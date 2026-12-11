@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -63,6 +64,12 @@ func TestSendToLiveRedisyun(t *testing.T) {
 		pkt := buildProdLogonPacket(t, "0868777056419165", "808c", 15, 0, "0868777056419165", "898604E6192391461728")
 		sendAndLog(t, pkt, true)
 	})
+	t.Run("Logon_Full_Batch", func(t *testing.T) {
+		for i := 0; i < 10000; i++ {
+			pkt := buildProdLogonPacket(t, "0868777056419165", "808c", 15, 0, "0868777056419165", "898604E6192391461728")
+			sendAndLog(t, pkt, true)
+		}
+	})
 
 	t.Run("Logon_Short46B", func(t *testing.T) {
 		raw, err := hex.DecodeString("3aa3000000060866663067140622001c0901000080030000000d0000000008666630671406220000000000004bac")
@@ -98,6 +105,63 @@ func TestSendToLiveRedisyun(t *testing.T) {
 	t.Run("Prescription_09CB", func(t *testing.T) {
 		pkt := buildDevicePacket(0x06, "0862813081106075", 0x09, 0xCB, []byte{0x01, 137})
 		sendAndLog(t, pkt, false)
+	})
+}
+
+func logonSingleDeviceBurst(t *testing.T) {
+	t.Run("Logon_SingleDevice_Burst", func(t *testing.T) {
+		addrStr := os.Getenv("REDISYUN_LIVE_ADDR")
+		if addrStr == "" {
+			if !isExplicitLiveRun() {
+				t.Skip("手动联调用例：请在 IDE 直接运行 TestSendToLiveRedisyun，或设置 REDISYUN_LIVE_ADDR=127.0.0.1:7518")
+			}
+			addrStr = "127.0.0.1:7518"
+		}
+
+		target, err := net.ResolveUDPAddr("udp4", addrStr)
+		const total = 10000
+		pkt := buildProdLogonPacket(t, "0868777056419165", "808c", 15, 0, "0868777056419165", "898604E6192391461728")
+
+		conn, err := net.DialUDP("udp4", nil, target)
+		if err != nil {
+			t.Fatalf("连接失败: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadBuffer(4 << 20)
+		_ = conn.SetWriteBuffer(4 << 20)
+
+		// 1. 单独起读协程，专门收 ACK 并计数
+		var received atomic.Int64
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			buf := make([]byte, 2048)
+			for received.Load() < total {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				n, err := conn.Read(buf)
+				if err != nil {
+					return // 3秒没新回包就结束统计
+				}
+				if n > 0 {
+					received.Add(1)
+				}
+			}
+		}()
+
+		// 2. 一口气发完（也可以起多个 goroutine 共用这一个 conn 并发 Write）
+		start := time.Now()
+		for i := 0; i < total; i++ {
+			if _, err := conn.Write(pkt); err != nil {
+				t.Fatalf("第 %d 包发送失败: %v", i, err)
+			}
+		}
+		sendCost := time.Since(start)
+
+		<-readDone
+		totalCost := time.Since(start)
+		got := received.Load()
+		t.Logf("单设备突发: 发送=%d 收到ACK=%d 发送耗时=%v 总耗时=%v 吞吐=%.0f pkt/s",
+			total, got, sendCost, totalCost, float64(got)/totalCost.Seconds())
 	})
 }
 
