@@ -131,7 +131,7 @@ func buildDevicePacket(addrType byte, addrHex string, cmdHigh, cmdLow byte, body
 	frame = binary.BigEndian.AppendUint16(frame, declaredLen)
 	frame = append(frame, cmdHigh, cmdLow)
 	frame = append(frame, body...)
-	return protocol.AppendCRC16(frame)
+	return protocol.AppendCRC16(frame) //预留2 cap 做crc校验
 }
 
 func sendUDPAndReadReply(t *testing.T, target *net.UDPAddr, payload []byte) []byte {
@@ -427,5 +427,83 @@ func TestNumericSignCallback(t *testing.T) {
 	}
 	if gotSign != "987654" {
 		t.Fatalf("数值型 sign 解码异常: got=%q want=987654", gotSign)
+	}
+}
+
+// TestRedisCircuitBreakerShadowFallback 验证 Redis 宕机后熔断器打开，心跳仍能借助影子缓存快速回包；
+// 同时验证 Redis 中已删除的状态键会清除影子缓存，不会在后续故障时复活旧状态。
+func TestRedisCircuitBreakerShadowFallback(t *testing.T) {
+	srv, mr, _, _, _ := newTestEnv(t, false, false)
+	const (
+		macnoCached  = "0862813083763399"
+		macnoDeleted = "0862813083763398"
+	)
+
+	_ = mr.Set(macnoCached+"_mtype", "000c")
+	_ = mr.Set(macnoDeleted+"_mtype", "000c")
+	mr.Select(12)
+	_ = mr.Set("gdnjzncdxt_"+macnoCached, "disable")
+	_ = mr.Set("gdnjzncdxt_"+macnoDeleted, "disable")
+	mr.Select(0)
+
+	beatBody := make([]byte, 120)
+	beatBody[8] = 0x09
+	pktCached := buildDevicePacket(0x06, macnoCached, 0x09, 0x02, beatBody)
+	pktDeleted := buildDevicePacket(0x06, macnoDeleted, 0x09, 0x02, beatBody)
+
+	// 1. 正常状态先发心跳，预热两台设备的 mtype 与 deviceStatus 影子缓存
+	firstReply := sendUDPAndReadReply(t, srv.Addr(), pktCached)
+	if len(firstReply) != 14+5+7+1+2 || firstReply[len(firstReply)-3]>>4 != 1 {
+		t.Fatalf("预热心跳应答异常: len=%d nibble=%d", len(firstReply), firstReply[len(firstReply)-3]>>4)
+	}
+	delWarmReply := sendUDPAndReadReply(t, srv.Addr(), pktDeleted)
+	if len(delWarmReply) != 14+5+7+1+2 || delWarmReply[len(delWarmReply)-3]>>4 != 1 {
+		t.Fatalf("待删设备预热心跳应答异常: len=%d nibble=%d", len(delWarmReply), delWarmReply[len(delWarmReply)-3]>>4)
+	}
+
+	// 删除 macnoDeleted 在 DB 12 的状态键，再发一次正常心跳确认影子缓存被清除（高 4 位恢复为 0）。
+	mr.Select(12)
+	mr.Del("gdnjzncdxt_" + macnoDeleted)
+	mr.Select(0)
+	afterDelReply := sendUDPAndReadReply(t, srv.Addr(), pktDeleted)
+	if afterDelReply[len(afterDelReply)-3]>>4 != 0 {
+		t.Fatalf("删除状态键后在线心跳高 4 位应为 0，实际=%d", afterDelReply[len(afterDelReply)-3]>>4)
+	}
+
+	// 2. 关闭 miniredis 模拟 Redis 宕机，连续发送心跳触发主库与设备库熔断
+	mr.Close()
+	for i := 0; i < 6; i++ {
+		reply := sendUDPAndReadReply(t, srv.Addr(), pktCached)
+		if len(reply) != 14+5+7+1+2 {
+			t.Fatalf("第 %d 次宕机心跳应答长度错误: got=%d", i+1, len(reply))
+		}
+		if reply[len(reply)-3]>>4 != 1 {
+			t.Fatalf("第 %d 次宕机心跳未命中影子缓存状态: got=%d want=1", i+1, reply[len(reply)-3]>>4)
+		}
+		if protocol.CRC16(reply[:len(reply)-2]) != binary.BigEndian.Uint16(reply[len(reply)-2:]) {
+			t.Fatalf("第 %d 次宕机心跳应答 CRC16 错误", i+1)
+		}
+	}
+
+	if srv.Metrics().RedisCircuitMainOpen.Load() == 0 {
+		t.Fatalf("期望主库熔断器已触发打开，实际 RedisCircuitMainOpen=0")
+	}
+	if srv.Metrics().RedisCircuitDeviceOpen.Load() == 0 {
+		t.Fatalf("期望设备库熔断器已触发打开，实际 RedisCircuitDeviceOpen=0")
+	}
+
+	// 3. 熔断打开后：再次发心跳应极速返回（无网络重试阻塞），且已删键设备不会复活旧的 disable 状态。
+	start := time.Now()
+	fastReply := sendUDPAndReadReply(t, srv.Addr(), pktCached)
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("熔断后回包耗时过长: %v（期望 <200ms）", elapsed)
+	}
+	if fastReply[len(fastReply)-3]>>4 != 1 {
+		t.Fatalf("熔断后快速回包未命中影子缓存: got=%d want=1", fastReply[len(fastReply)-3]>>4)
+	}
+
+	deletedOutageReply := sendUDPAndReadReply(t, srv.Addr(), pktDeleted)
+	if deletedOutageReply[len(deletedOutageReply)-3]>>4 != 0 {
+		t.Fatalf("已删除的状态键在宕机期间不应复活旧 disable，实际高 4 位=%d", deletedOutageReply[len(deletedOutageReply)-3]>>4)
 	}
 }

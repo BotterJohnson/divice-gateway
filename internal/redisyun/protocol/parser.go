@@ -20,6 +20,8 @@ const (
 	beatMinLen = 83
 	// bedMinLen 是床心跳在 PHP 中的长度告警阈值。
 	bedMinLen = 106
+	// ExtendedHeartbeatMinLen 是扩展心跳可安全合并的最小报文长度（覆盖普通/床垫 83B 与床 106B）。
+	ExtendedHeartbeatMinLen = bedMinLen
 	// mattRegionSpan 是单个加热区域的字节跨度：读到温度后用 3 字节补齐。
 	mattRegionSpan = 10
 	// mattressFlagCount 是位标志数组的长度。
@@ -110,11 +112,15 @@ func low5(b byte) int {
 	return int(b & 0x1F)
 }
 
-// hasExtendedHeartbeat 判断心跳是否带扩展数据域：长度超过 addrLen+18 且该位置为 09。
+// HasExtendedHeartbeat 判断心跳是否带扩展数据域：长度超过 addrLen+18 且该位置为 09。
 // 标记随地址长度定位，后续解析仍沿用 PHP 的固定正文偏移 29，对应 8 字节地址布局。
-func hasExtendedHeartbeat(data []byte, h FrameHeader) bool {
+func HasExtendedHeartbeat(data []byte, h FrameHeader) bool {
 	index := h.AddrLen + 18
 	return len(data) > index && data[index] == extendedMark
+}
+
+func hasExtendedHeartbeat(data []byte, h FrameHeader) bool {
+	return HasExtendedHeartbeat(data, h)
 }
 
 // parseMattressRegions 从 start 起顺序解析四个加热区域，返回区域 map 与解析结束后的偏移，

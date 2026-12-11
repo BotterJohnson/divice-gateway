@@ -30,9 +30,12 @@ type Config struct {
 	RelayAllowIPs []string // 发送中转请求的来源 IP 列表。
 	RelaySecret   string   // 非空时校验中转请求中的共享密钥。
 
-	// 分片并发配置：按 macno 哈希分片，保障同设备包入队顺序。
-	Shards         int // REDISYUN_SHARDS，每个分片对应一个 UDP worker。
-	ShardQueueSize int // 单个分片的等待队列容量。
+	// 并发与每设备弹性队列配置：按 macno 独立排队 + 共享 worker 池，取消固定分片满即丢。
+	Workers           int   // REDISYUN_WORKERS，共享业务 worker 数（默认 64，兼容回落 REDISYUN_SHARDS）。
+	MaxPendingBytes   int64 // REDISYUN_MAX_PENDING_BYTES，全局内存缓冲预算上限（默认 128 MiB）。
+	CoalesceHeartbeat bool  // REDISYUN_COALESCE_HEARTBEAT，是否合并同设备队尾相邻 0902 心跳（默认 true）。
+	Shards            int   // 历史兼容字段（REDISYUN_SHARDS），未设置 Workers 时作为回落值。
+	ShardQueueSize    int   // 历史兼容字段（REDISYUN_SHARD_QUEUE_SIZE），已不再触发 256 满即丢。
 
 	// Redis 双库连接配置：DB 0（默认无前缀）和 DB 12（默认前缀 gdnjzncdxt_）。
 	MainRedis    redisclient.RedisConfig // 保存设备地址、机型、上报结果和交易回调的客户端配置。
@@ -97,7 +100,7 @@ func LoadConfig(envFile string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	poolSize, err := parsePositiveInt(lookupSetting(values, "64", "REDISYUN_REDIS_POOL_SIZE"), "REDISYUN_REDIS_POOL_SIZE")
+	poolSize, err := parsePositiveInt(lookupSetting(values, "128", "REDISYUN_REDIS_POOL_SIZE"), "REDISYUN_REDIS_POOL_SIZE")
 	if err != nil {
 		return Config{}, err
 	}
@@ -109,9 +112,9 @@ func LoadConfig(envFile string) (Config, error) {
 		Password:     password,
 		PoolSize:     poolSize,
 		MinIdleConns: min(16, poolSize),
-		DialTimeout:  2 * time.Second,
-		ReadTimeout:  2 * time.Second,
-		WriteTimeout: 2 * time.Second,
+		DialTimeout:  1 * time.Second,
+		ReadTimeout:  1 * time.Second,
+		WriteTimeout: 1 * time.Second,
 	}
 	mainRedis := baseRedis
 	mainRedis.DB = mainDB
@@ -123,13 +126,38 @@ func LoadConfig(envFile string) (Config, error) {
 		return Config{}, errors.New("REDISYUN_UDP_ADDR 不能为空")
 	}
 
-	shards, err := parsePositiveInt(lookupSetting(values, "32", "REDISYUN_SHARDS"), "REDISYUN_SHARDS")
+	// 优先在环境与 .env 中查找新配置 REDISYUN_WORKERS；仅当两处均未设置时才回落到旧配置 REDISYUN_SHARDS，
+	// 避免进程环境中残留无效的废弃 REDISYUN_SHARDS 覆盖 .env 中有效的 REDISYUN_WORKERS。
+	rawWorkers, ok := lookupKeyAcrossSources(values, "REDISYUN_WORKERS")
+	if !ok {
+		if legacyShards, hasLegacy := lookupKeyAcrossSources(values, "REDISYUN_SHARDS"); hasLegacy {
+			rawWorkers = legacyShards
+		} else {
+			rawWorkers = "64"
+		}
+	}
+	workers, err := parsePositiveInt(rawWorkers, "REDISYUN_WORKERS")
 	if err != nil {
 		return Config{}, err
 	}
-	shardQueueSize, err := parsePositiveInt(lookupSetting(values, "256", "REDISYUN_SHARD_QUEUE_SIZE"), "REDISYUN_SHARD_QUEUE_SIZE")
+	shards := workers
+	shardQueueSize := 256
+	if rawLegacyQueue := strings.TrimSpace(lookupSetting(values, "", "REDISYUN_SHARD_QUEUE_SIZE")); rawLegacyQueue != "" {
+		if parsed, parseErr := parsePositiveInt(rawLegacyQueue, "REDISYUN_SHARD_QUEUE_SIZE"); parseErr == nil {
+			shardQueueSize = parsed
+		}
+	}
+	maxPendingBytes, err := parsePositiveInt64(lookupSetting(values, strconv.FormatInt(128<<20, 10), "REDISYUN_MAX_PENDING_BYTES"), "REDISYUN_MAX_PENDING_BYTES")
 	if err != nil {
 		return Config{}, err
+	}
+	coalesceHeartbeat := true
+	if rawCoalesce := strings.TrimSpace(lookupSetting(values, "", "REDISYUN_COALESCE_HEARTBEAT")); rawCoalesce != "" {
+		parsed, err := strconv.ParseBool(rawCoalesce)
+		if err != nil {
+			return Config{}, fmt.Errorf("REDISYUN_COALESCE_HEARTBEAT 无效: %w", err)
+		}
+		coalesceHeartbeat = parsed
 	}
 
 	relayHost := strings.TrimSpace(lookupSetting(values, "", "DEVICE_RELAY_HOST"))
@@ -199,12 +227,15 @@ func LoadConfig(envFile string) (Config, error) {
 		RelayPort:              relayPort,
 		RelayAllowIPs:          relayAllowIPs,
 		RelaySecret:            relaySecret,
+		Workers:                workers,
+		MaxPendingBytes:        maxPendingBytes,
+		CoalesceHeartbeat:      coalesceHeartbeat,
 		Shards:                 shards,
 		ShardQueueSize:         shardQueueSize,
 		MainRedis:              mainRedis,
 		DeviceRedis:            deviceRedis,
 		DevicePrefix:           lookupSetting(values, "gdnjzncdxt_", "REDISYUN_DEVICE_PREFIX"),
-		RedisTimeout:           2 * time.Second,
+		RedisTimeout:           500 * time.Millisecond,
 		CallbackURL:            strings.TrimSpace(lookupSetting(values, "", "DEVICE_CALLBACK_URL")),
 		CallbackHost:           strings.TrimSpace(lookupSetting(values, "cbd.cbdjj.com", "DEVICE_CALLBACK_HOST")),
 		CallbackDialTimeout:    5 * time.Second,
@@ -223,6 +254,17 @@ func LoadConfig(envFile string) (Config, error) {
 		ShutdownTimeout:        10 * time.Second,
 	}
 	return cfg, nil
+}
+
+// lookupKeyAcrossSources 按“进程环境优先于 .env”查找单个配置键。
+func lookupKeyAcrossSources(values map[string]string, key string) (string, bool) {
+	if value, ok := os.LookupEnv(key); ok {
+		return value, true
+	}
+	if value, ok := values[key]; ok {
+		return value, true
+	}
+	return "", false
 }
 
 // lookupSetting 先检查进程环境，再读取配置文件。同一来源优先使用靠前的键名。
@@ -251,6 +293,14 @@ func parsePort(raw, name string) (int, error) {
 
 func parsePositiveInt(raw, name string) (int, error) {
 	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 1 {
+		return 0, fmt.Errorf("%s 必须是正整数", name)
+	}
+	return v, nil
+}
+
+func parsePositiveInt64(raw, name string) (int64, error) {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil || v < 1 {
 		return 0, fmt.Errorf("%s 必须是正整数", name)
 	}
