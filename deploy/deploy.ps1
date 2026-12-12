@@ -1,8 +1,8 @@
-# Build a Linux release from the two workspaces. Only -Deploy switches the live services.
+# Build a Linux release from the Go workspace. Only -Deploy switches the live services.
 param(
     [string]$Target = 'root@47.107.102.243',
-    [string]$PhpRoot = 'D:\Botter\WorkProject\szld',
     [switch]$Deploy,
+    [switch]$DebugLogs,
     [switch]$BuildOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -29,15 +29,11 @@ try {
     foreach ($name in 'redisyun','gateway','swooleyun') {
         Invoke-Checked go @('build','-trimpath','-o',"$stage/$name","./cmd/$name")
     }
-    foreach ($file in 'switch.sh','prepare.php','szld-go@.service','legacy.sha256') {
+    foreach ($file in 'switch.sh','szld-go@.service') {
         $content = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $file)).Replace("`r`n","`n")
         [IO.File]::WriteAllText("$stage/$file", $content, [Text.UTF8Encoding]::new($false))
     }
-    foreach ($file in 'common/library/GatewayDelivery.php','api/controller/Device.php','common/model/DeviceOrder.php','api/controller/Index.php') {
-        $dest = "$stage/application/$file"
-        New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
-        Copy-Item -LiteralPath "$PhpRoot/application/$file" -Destination $dest
-    }
+    if ($DebugLogs) { New-Item -ItemType File -Path "$stage/debug-logs" | Out-Null }
     Invoke-Checked tar @('-czf',$archive,'-C',$stage,'.')
     Write-Host "Release package: $archive"
     if ($BuildOnly) { return }

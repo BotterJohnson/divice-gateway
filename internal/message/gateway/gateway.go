@@ -41,7 +41,8 @@ func serve(ctx context.Context, wsAddr, udpAddr string, cfg Config, redis *redis
 	udpDone := make(chan error, 1)
 	gnetLog := gnet.WithLogger(gnetLogger{logger.With("component", "gnet")})
 	go func() {
-		wsDone <- gnet.Run(wsEngine, "tcp4://"+wsAddr, gnet.WithNumEventLoop(10), gnet.WithTicker(true), gnetLog)
+		// 切换时旧连接可能仍处于 TIME_WAIT，允许重绑已停止监听的 TCP 地址。
+		wsDone <- gnet.Run(wsEngine, "tcp4://"+wsAddr, gnet.WithReuseAddr(true), gnet.WithNumEventLoop(10), gnet.WithTicker(true), gnetLog)
 	}()
 	go func() {
 		udpListenAddr := "udp4://" + udpAddr //监听ipv4网卡上的udp接口
