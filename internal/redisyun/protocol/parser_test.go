@@ -3,6 +3,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"testing"
@@ -602,6 +603,54 @@ func TestBuildOnlineReplyNewAck(t *testing.T) {
 	}
 }
 
+// TestSplitFrames 验证实机合包拆分、数据域伪帧头和校验失败时的整包回退。
+func TestSplitFrames(t *testing.T) {
+	mode, err := hex.DecodeString("3aa3000000060868377077813684000509c604010041000046d0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beat, err := hex.DecodeString("3aa30000000608683770778136840043090208683770778136840900360201004000000000020100000000000000000000000000000000000000000000000000000000000000000000000000000000001200904e7f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withMagic := newFrame(longAddrType, longAddr, 26).
+		autoDeclared().cmd(0x09, 0xC6).atBytes(21, Header[:]...).frame()
+	badBeat := bytes.Clone(beat)
+	badBeat[len(badBeat)-1] ^= 1
+	overLimit := bytes.Repeat(mode, 17)
+
+	for _, tc := range []struct {
+		name   string
+		data   []byte
+		frames [][]byte
+	}{
+		{"单帧声明长度不符", mode, [][]byte{mode}},
+		{"模式后接心跳", bytes.Join([][]byte{mode, beat}, nil), [][]byte{mode, beat}},
+		{"心跳后接模式", bytes.Join([][]byte{beat, mode}, nil), [][]byte{beat, mode}},
+		{"三帧与数据域伪帧头", bytes.Join([][]byte{withMagic, beat, mode}, nil), [][]byte{withMagic, beat, mode}},
+		{"尾帧 CRC 错误", bytes.Join([][]byte{mode, badBeat}, nil), nil},
+		{"超过帧数上限", overLimit, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.frames
+			if want == nil {
+				want = [][]byte{tc.data}
+			}
+			got := SplitFrames(tc.data)
+			if len(got) != len(want) {
+				t.Fatalf("帧数 = %d，期望 %d", len(got), len(want))
+			}
+			offset := 0
+			for i, frame := range got {
+				if !bytes.Equal(frame, want[i]) || &frame[0] != &tc.data[offset] {
+					t.Fatalf("第 %d 帧内容或底层切片不匹配: %x", i+1, frame)
+				}
+				offset += len(frame)
+			}
+		})
+	}
+}
+
 // TestParseLogon 验证登录报文的字段偏移、小写十六进制与 ccid 的零截断。
 func TestParseLogon(t *testing.T) {
 	f := newFrame(longAddrType, longAddr, 60).
@@ -627,6 +676,29 @@ func TestParseLogon(t *testing.T) {
 	wantString(t, payload, "imei", "01a203b405c607d8")
 	// ccid 共 20 字节，ASCII 之后全为 0，按首个 0x00 截断。
 	wantString(t, payload, "ccid", "8986001234567890")
+
+	t.Run("46 字节无 CCID 登录", func(t *testing.T) {
+		data := newFrame(longAddrType, longAddr, 26).autoDeclared().cmd(0x09, 0x01).
+			atBytes(20, 0x80, 0x03).
+			atBytes(30, 0x01, 0xA2, 0x03, 0xB4, 0x05, 0xC6, 0x07, 0xD8).frame()
+		badCRC := bytes.Clone(data)
+		badCRC[len(badCRC)-1] ^= 1
+		for _, frame := range [][]byte{data, badCRC} {
+			p, mtype, short := ParseLogon(frame, mustHeader(t, frame))
+			if short || mtype != "8003" {
+				t.Errorf("shortPacket = %v，mtype = %q，期望 false 和 8003", short, mtype)
+			}
+			wantString(t, p, "imei", "01a203b405c607d8")
+			wantString(t, p, "ccid", "")
+		}
+	})
+
+	t.Run("CRC16 不补足截断的 IMEI", func(t *testing.T) {
+		data := newFrame(longAddrType, longAddr, 19).autoDeclared().cmd(0x09, 0x01).frame()
+		if _, _, short := ParseLogon(data, mustHeader(t, data)); !short {
+			t.Error("IMEI 少 1 字节时应标记短包")
+		}
+	})
 
 	t.Run("短包仍返回零值兜底", func(t *testing.T) {
 		shortData := newFrame(longAddrType, longAddr, 10).autoDeclared().cmd(0x09, 0x01).frame()

@@ -425,42 +425,62 @@ func (s *Server) readDeviceLoop(ctx context.Context) {
 		// 立即记录收包时间与全链路 trace_id，用于后续统计排队等待耗时与端到端总耗时（trace.done）。
 		s.metrics.PacketsReceived.Add(1)
 		receivedAt := time.Now()
-		// buf 会在下一次 ReadFromUDP 被覆盖，入队前必须按实际长度克隆独立切片。
-		packet := bytes.Clone(buf[:n])
-		traceID := logutil.NewTraceID()
-
-		task := scheduledTask{
-			data:       packet,
-			remote:     remote,
-			traceID:    traceID,
-			receivedAt: receivedAt,
-		}
+		packet := buf[:n]
+		frames := [][]byte{packet}
 		// 收包侧单次解析帧头：
 		// - 成功时提取 macno 作为设备排队键、缓存 FrameHeader 供 worker 直接复用，并推导心跳合并标记；
 		// - 帧头截断/失败时记录 headerErr 交由 worker 限流告警，避免二次解析；
 		// - 非设备帧或解析失败时回落到来源地址 remote.String() 作为排队键。
-		key := ""
-		if protocol.IsDeviceFrame(packet) {
-			if hdr, err := protocol.ParseFrameHeader(packet); err == nil {
-				task.hasHeader = true
-				task.hdr = hdr
-				task.coalesceCmd = coalesceCmdOf(packet, hdr)
-				key = hdr.MacNo.String()
-			} else {
-				task.headerErr = err
+		var hdr protocol.FrameHeader
+		var headerErr error
+		isDevice := protocol.IsDeviceFrame(packet)
+		if isDevice {
+			hdr, headerErr = protocol.ParseFrameHeader(packet)
+			if headerErr == nil && !hdr.CRCMatch {
+				frames = protocol.SplitFrames(packet)
 			}
 		}
-		if key == "" && remote != nil {
-			key = remote.String()
+		split := len(frames) > 1
+		if split && s.logger.Enabled(ctx, slog.LevelDebug) {
+			s.logger.DebugContext(ctx, "udp.packet_split",
+				"remote", remoteString(remote), "len", n, "frames", len(frames))
 		}
 
-		// 入队使用独立的 readEnqueueCtx 而非外部 ctx：
-		// 这样收到退出信号时，已经从 socket 读出的这包仍能完成入队并排空；
-		// 只有在关停超时强制中止时 Enqueue 才会返回 false，此时计入丢弃指标并退出循环。
-		if !s.scheduler.Enqueue(s.readEnqueueCtx, key, task) {
-			s.metrics.PacketsDroppedFull.Add(1)
-			s.logs.Limited(slog.LevelWarn, "udp.packet_dropped_shutdown", "key", key, "len", len(packet))
-			return
+		for _, frame := range frames {
+			if split {
+				// SplitFrames 已确认每条子帧的帧头和 CRC16。
+				hdr, _ = protocol.ParseFrameHeader(frame)
+			}
+			// buf 会在下一次 ReadFromUDP 被覆盖，入队前必须按实际长度克隆独立切片。
+			task := scheduledTask{
+				data:       bytes.Clone(frame),
+				remote:     remote,
+				traceID:    logutil.NewTraceID(),
+				receivedAt: receivedAt,
+				headerErr:  headerErr,
+			}
+			key := ""
+			if isDevice && headerErr == nil {
+				task.hasHeader = true
+				task.hdr = hdr
+				// 合包内每条心跳都独立处理，避免队列合并吞掉其中一条的应答。
+				if !split {
+					task.coalesceCmd = coalesceCmdOf(frame, hdr)
+				}
+				key = hdr.MacNo.String()
+			}
+			if key == "" && remote != nil {
+				key = remote.String()
+			}
+
+			// 入队使用独立的 readEnqueueCtx 而非外部 ctx：
+			// 这样收到退出信号时，已经从 socket 读出的这包仍能完成入队并排空；
+			// 只有在关停超时强制中止时 Enqueue 才会返回 false，此时计入丢弃指标并退出循环。
+			if !s.scheduler.Enqueue(s.readEnqueueCtx, key, task) {
+				s.metrics.PacketsDroppedFull.Add(1)
+				s.logs.Limited(slog.LevelWarn, "udp.packet_dropped_shutdown", "key", key, "len", len(frame))
+				return
+			}
 		}
 	}
 }

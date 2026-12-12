@@ -145,12 +145,74 @@ func ParseFrameHeader(data []byte) (FrameHeader, error) {
 	h.CmdLow = data[h.AddrLen+addrFieldStart+3]
 	h.CmdHex = fmt.Sprintf("%02X%02X", h.CmdHigh, h.CmdLow)
 
-	if len(data) >= crcLen {
-		h.CRCMatch = CRC16(data[:len(data)-crcLen]) == binary.BigEndian.Uint16(data[len(data)-crcLen:])
-	}
+	h.CRCMatch = frameCRCMatch(data)
 	// 整帧 = 前导与地址 + 声明长度字段 + 声明长度（含指令 2 字节）+ CRC。
 	h.LenMatch = len(data) == h.AddrLen+addrFieldStart+declaredLenSize+int(h.DeclaredLen)+crcLen
 	return h, nil
+}
+
+// frameCRCMatch 检查帧尾的两字节大端 CRC16，无需构造帧头。
+func frameCRCMatch(data []byte) bool {
+	return len(data) >= crcLen &&
+		CRC16(data[:len(data)-crcLen]) == binary.BigEndian.Uint16(data[len(data)-crcLen:])
+}
+
+// SplitFrames 按帧头和 CRC16 拆分合包，返回顺序与数据报一致，并复用原报文字节。
+// 整包校验通过或无法完整拆分时，返回原报文供调用方按单帧处理。
+func SplitFrames(data []byte) [][]byte {
+	const minFrameLen = addrFieldStart + 2 + headerTrailerLen + crcLen
+	const maxFrames = 16
+	const maxSplitPacketLen = 2048
+	if len(data) < 2*minFrameLen || len(data) > maxSplitPacketLen || !IsDeviceFrame(data) || frameCRCMatch(data) {
+		return [][]byte{data}
+	}
+
+	// 限制拆包报文上限与回溯累计校验字节数，防止恶意密集伪帧头放大收包协程 CPU 开销。
+	remainingCRCBytes := 4 * int64(len(data))
+	valid := func(frame []byte) bool {
+		if int64(len(frame)) > remainingCRCBytes {
+			remainingCRCBytes = 0
+			return false
+		}
+		remainingCRCBytes -= int64(len(frame))
+		if len(frame) < addrFieldStart+AddrLength(frame[addrTypeIndex])+headerTrailerLen+crcLen {
+			return false
+		}
+		h, err := ParseFrameHeader(frame)
+		return err == nil && h.CRCMatch
+	}
+
+	// 09C6 固件的声明长度可能偏短。遇到数据域中的伪帧头时，继续尝试后续边界。
+	var frames [maxFrames][]byte
+	var split func(rest []byte, index int) int
+	split = func(rest []byte, index int) int {
+		if index+1 < maxFrames {
+			for start := minFrameLen; start <= len(rest)-minFrameLen && remainingCRCBytes > 0; {
+				next := bytes.Index(rest[start:], Header[:])
+				if next < 0 || start+next > len(rest)-minFrameLen {
+					break
+				}
+				end := start + next
+				part := rest[:end:end]
+				if valid(part) {
+					if count := split(rest[end:], index+1); count > 0 {
+						frames[index] = part
+						return count
+					}
+				}
+				start = end + 1
+			}
+		}
+		if index > 0 && valid(rest) {
+			frames[index] = rest[:len(rest):len(rest)]
+			return index + 1
+		}
+		return 0
+	}
+	if count := split(data, 0); count > 0 {
+		return frames[:count:count]
+	}
+	return [][]byte{data}
 }
 
 // DelZero 截断到首个 0x00 字节之前并转为文本，对应 Monitor::delzero。

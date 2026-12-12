@@ -151,23 +151,32 @@ func parseMattressRegions(r reader, start int) (map[string]any, int) {
 //	+4..+7(4B): 软件版本 rtype | +8..+11(4B): 设备地址 addr | +12..+19(8B): IMEI
 //	+20..+25(6B): 保留跳过     | +26..+45(20B): CCID（截断至首个 0x00）
 func ParseLogon(data []byte, h FrameHeader) (map[string]any, string, bool) {
-	r := reader{data: data}
 	start := h.AddrLen + payloadBase
-	// 最后一个字段 ccid 恰好结束于 start+46，因此该处即 PHP 的长度告警位置。
-	shortPacket := len(data) < start+46
+	// COMPAT: redisreal.php:170-185 按含 CCID 的布局告警并直接取帧尾。
+	// 8003 等固件省略 CCID，需先排除 CRC16，并以 IMEI 是否完整判定短包。
+	if len(data) >= crcLen && (h.CRCMatch || len(data) == start+26+crcLen) {
+		data = data[:len(data)-crcLen]
+	}
+	r := reader{data: data}
+	shortPacket := len(data) < start+20
 
 	mtypeHex := r.hexAt(start, 4) // +0..+3: 4 字节设备类型，取末尾 4 位 hex（后 2 字节）
 	mtype := mtypeHex
 	if len(mtype) > 4 {
 		mtype = mtype[len(mtype)-4:]
 	}
+	ccid := ""
+	// 仅在正文完整覆盖 20 字节 CCID 字段时读取，避免 46B 无 CCID 帧或坏尾回落帧把 CRC/下一帧头误读为 CCID。
+	if len(data) >= start+46 {
+		ccid = DelZero(r.bytesAt(start+26, 20))
+	}
 	payload := map[string]any{
 		"macno": h.MacNo.JSONValue(),
 		"mtype": mtype,
-		"rtype": r.uintAt(start+4, 4),             // +4..+7: 软件版本号（4B 大端）
-		"addr":  r.uintAt(start+8, 4),             // +8..+11: 设备地址（4B 大端）
-		"imei":  r.hexAt(start+12, 8),             // +12..+19: 模块 IMEI（8B 小写 hex）；+20..+25 跳过 6B 保留
-		"ccid":  DelZero(r.bytesAt(start+26, 20)), // +26..+45: SIM 卡 CCID（20B ASCII，遇 0x00 截断）
+		"rtype": r.uintAt(start+4, 4), // +4..+7: 软件版本号（4B 大端）
+		"addr":  r.uintAt(start+8, 4), // +8..+11: 设备地址（4B 大端）
+		"imei":  r.hexAt(start+12, 8), // +12..+19: 模块 IMEI（8B 小写 hex）；+20..+25 跳过 6B 保留
+		"ccid":  ccid,                 // +26..+45: SIM 卡 CCID（20B ASCII，遇 0x00 截断）
 	}
 	return payload, mtype, shortPacket
 }
