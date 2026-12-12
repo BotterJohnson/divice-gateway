@@ -255,6 +255,7 @@ func StartServer(ctx context.Context, cfg Config, h PacketHandler, logger *slog.
 		"max_pending_bytes", cfg.MaxPendingBytes,
 		"coalesce_heartbeat", cfg.CoalesceHeartbeat,
 		"relay_enabled", relayConn != nil,
+		"relay_addr", s.RelayAddr(),
 		"echo_unknown", cfg.EchoUnknownPacket,
 	)
 	return s, nil
