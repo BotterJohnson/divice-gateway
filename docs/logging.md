@@ -81,6 +81,35 @@ traceCtx := logutil.WithTraceStart(logutil.WithTraceID(ctx, logutil.NewTraceID()
 - `message` ← 上游：UDP 封套若在顶层携带 `"trace_id"` 字段，`internal/message/udp/forward.go` 会优先继承该值而不是新生成，从而把 redisyun 的收包与 message 的转发串成一条链路。
 - 新增跨服务调用时，优先复用上述两种载体，不要自造新的关联字段。
 
+## 业务异常排查
+
+在服务器进入当前发布目录，实时查看三个服务的告警。跨天或切换版本后重新运行命令。
+
+```bash
+cd /opt/szld-go/active/internal
+tail -n 0 -F */log/*-$(date +%F).log | grep --line-buffered -E '\| (WARN|ERROR) +\|'
+```
+
+排查单台设备时，把下面的号码换成目标机号。该命令也匹配带 `cbd_` 前缀的终端。若某行只有连接号，继续按 `fd` 或第三列 `trace_id` 搜索。PHP 转发可能产生新的跟踪号。
+
+```bash
+grep -hF '0868377079772656' */log/*-$(date +%F).log | sort | tail -60
+```
+
+| 现象 | 事件或字段 | 如何判断 |
+| --- | --- | --- |
+| 控制接口 HTTP 200 但拒单 | WARN `http.business_failed` | 看 `business_code`、`failure_reason` 和机号。下发失败另有 ERROR `*.send_failed` |
+| 设备无应答 | WARN `start.ack_timeout`、`ack.timeout`、`ota.chunk_timeout` | 核对流水、指令或分块偏移。超时不能证明设备未执行 |
+| 等待很久 | DEBUG `ack.received`、INFO `ack.canceled`、`stop.wait_empty` | 分别代表收到应答、调用方取消、旧停机接口等待结束。访问日志超 2 秒仍记慢请求 |
+| Redis 读取失败或应答格式不对 | ERROR `ack.lookup_failed` | 核对 `redis_errors`、`invalid_replies`。计数按轮询次数统计 |
+| 页面无实时数据 | `offline_reason=binding_missing`、WARN `sendmessage.binding_expired` | 没有绑定时查 DEBUG 访问日志。超过 60 秒未续期时查 `age_seconds` |
+| 页面重连 | WARN `ws.binding_replaced` | 对照 `old_fd` 和 `fd`。正常重连也可能触发。同一连接续期不会触发 |
+| 推送未到达 | WARN `udp.route_miss`、`udp.session_missing`、ERROR `udp.push_rejected` | 分别检查 Redis 绑定、本机连接和写帧错误。`udp.push_accepted` 只能证明网关已提交写入 |
+| 回调返回业务失败 | WARN `callback.business_failed` | 检查 4 KiB 内 JSON 顶层数字或字符串 0、-1 的 code，或布尔值 success=false。第三方可能使用不同约定，需再核实 |
+| 交易回调重试耗尽 | WARN `callback.outbox_retry`、ERROR `callback.outbox_dead_letter` | 按 `event_id` 核查下游订单及 Redis DB0 死信，避免重复结算 |
+
+回调的 `scope=http` 只说明 HTTP 投递结果。业务告警和响应读取失败只做诊断，不改变原有重试、去重、响应码或退款逻辑。空响应、非 JSON 和超长响应无法据此确认业务成功。限频日志里的 `suppressed` 表示该实例自上次输出后省略的同名事件数，可能来自多台设备。没有下一次输出时不会单独补报。
+
 ## 日志分级与性能纪律
 
 - **生产默认 `INFO`**：只记录启停、关键业务事件（登录、停止、模式切换、升级等）与限流告警。

@@ -79,6 +79,18 @@ func (h *Handler) HandlePacket(ctx context.Context, data []byte, remote *net.UDP
 		h.HandleHeaderError(ctx, data, remote, err)
 		return nil
 	}
+	if !hdr.CRCMatch {
+		frames := protocol.SplitFrames(data)
+		if len(frames) > 1 {
+			var replies [][]byte
+			for _, frame := range frames {
+				// SplitFrames 已确认每条子帧的帧头和 CRC16。
+				frameHeader, _ := protocol.ParseFrameHeader(frame)
+				replies = append(replies, h.HandleParsedPacket(ctx, frame, remote, frameHeader)...)
+			}
+			return replies
+		}
+	}
 	return h.HandleParsedPacket(ctx, data, remote, hdr)
 }
 

@@ -154,7 +154,8 @@ func TestOutboxPublishDeliversWithStableHeader(t *testing.T) {
 		t.Fatalf("写入待投记录失败: %v", err)
 	}
 
-	waitUntil(t, 3*time.Second, func() bool { return len(rec.snapshot()) == 1 }, "等待首次投递")
+	// HTTP 处理器记录请求后，投递协程还要读取响应、更新指标并写回 Redis。
+	waitUntil(t, 3*time.Second, func() bool { return len(rec.snapshot()) == 1 && env.mr.Exists("redisyun:cb:done:"+ev.EventID) }, "等待首次投递写回完成标记")
 	got := rec.snapshot()[0]
 	if got.EventID != ev.EventID {
 		t.Fatalf("事件 ID 头异常: got=%q want=%q", got.EventID, ev.EventID)
@@ -206,7 +207,7 @@ func TestOutboxRetriesAfterHTTPFailure(t *testing.T) {
 		t.Fatalf("写入待投记录失败: %v", err)
 	}
 
-	waitUntil(t, 5*time.Second, func() bool { return len(rec.snapshot()) >= 2 }, "等待失败后重试成功")
+	waitUntil(t, 5*time.Second, func() bool { return len(rec.snapshot()) >= 2 && env.mr.Exists("redisyun:cb:done:"+ev.EventID) }, "等待失败后重试成功")
 	hits := rec.snapshot()
 	for _, h := range hits {
 		if h.EventID != ev.EventID {
@@ -218,6 +219,26 @@ func TestOutboxRetriesAfterHTTPFailure(t *testing.T) {
 	}
 	if env.m.CallbackDurableSucceeded.Load() != 1 {
 		t.Fatalf("应最终成功一次: %d", env.m.CallbackDurableSucceeded.Load())
+	}
+}
+
+// TestBusinessWarningDoesNotRetry 验证业务告警不会造成交易重复投递。
+func TestBusinessWarningDoesNotRetry(t *testing.T) {
+	env := newOutboxEnv(t)
+	var logs strings.Builder
+	env.logs = logutil.NewLimiter(slog.New(slog.NewTextHandler(&logs, nil)))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"code":0}`)
+	}))
+	defer srv.Close()
+	ob := env.start(t)
+	ev := TransactionEvent{EventID: "test-reject", Event: "start", URL: srv.URL, Body: "data%5Bmacno%5D=123"}
+	if err := ob.Publish(t.Context(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, time.Second, func() bool { return env.mr.Exists("redisyun:cb:done:" + ev.EventID) }, "等待完成标记")
+	if env.m.CallbackDurableRetried.Load() != 0 || !strings.Contains(logs.String(), "callback.business_failed") || !strings.Contains(logs.String(), "macno=123") {
+		t.Fatal(logs.String())
 	}
 }
 

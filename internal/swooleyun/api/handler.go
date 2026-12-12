@@ -58,6 +58,7 @@ type Handler struct {
 	httpCli *httpclient.Client
 	otaMgr  *ota.Manager
 	logger  *slog.Logger
+	logs    *logutil.Limiter
 
 	// 固定分片锁：保证同 macno 的同步控制指令串行，零内存增长，防止覆盖共享应答键（如 :09C6）。
 	deviceLocks [deviceLockShards]sync.Mutex
@@ -109,6 +110,7 @@ func NewHandler(
 		sender:     sender,
 		httpCli:    httpCli,
 		otaMgr:     otaMgr,
+		logs:       logutil.NewLimiter(logger.With("component", "api")),
 		logger:     logger.With("component", "api"),
 		watcherSem: make(chan struct{}, cfg.MaxStartWatchers),
 		baseCtx:    ctx,
@@ -153,6 +155,10 @@ type apiResponse struct {
 }
 
 func writeJSON(c *gin.Context, code any, data any, msg string) {
+	c.Set("business_code", code)
+	if code == 0 || code == "0" {
+		c.Set("failure_reason", msg)
+	}
 	c.JSON(http.StatusOK, apiResponse{
 		Code: code,
 		Data: data,
@@ -170,6 +176,7 @@ func (h *Handler) Start(c *gin.Context) {
 	p := ParseRequestParams(c)
 
 	macno := strings.TrimSpace(p.String("macno", ""))
+	c.Set("macno", macno)
 	sysnumU64 := p.Uint64("sysnum", 0)
 	duration := uint32(p.Uint64("time", 0))
 	money := uint32(p.Uint64("money", 0))
@@ -184,7 +191,7 @@ func (h *Handler) Start(c *gin.Context) {
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
 	if err != nil {
-		h.logger.WarnContext(ctx, "start.redis_error", "macno", macno, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "start.redis_error", "macno", macno, "error", err)
 		writeJSON(c, 0, "", "设备不存在")
 		return
 	}
@@ -226,7 +233,7 @@ func (h *Handler) Start(c *gin.Context) {
 	// FIXME: 设备 ACK 只携带业务流水，迟到的 ACK 仍可能解除同流水重试的监控。
 	snapshot, err := h.store.SetStartWatch(ctx, macno, respKey, notifyURL, rand.Text(), watchData)
 	if err != nil {
-		h.logger.WarnContext(ctx, "start.set_watch_failed", "macno", macno, "key", respKey, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "start.set_watch_failed", "macno", macno, "key", respKey, "error", err)
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
@@ -236,7 +243,7 @@ func (h *Handler) Start(c *gin.Context) {
 		if _, cleanupErr := h.store.CompareAndDelete(context.WithoutCancel(ctx), respKey, snapshot); cleanupErr != nil {
 			h.logger.WarnContext(ctx, "start.rollback_watch_failed", "macno", macno, "key", respKey, "error", cleanupErr)
 		}
-		h.logger.WarnContext(ctx, "start.send_failed", "macno", macno, "target", fmt.Sprintf("%s:%d", info.IP, info.Port), "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "start.send_failed", "macno", macno, "target", fmt.Sprintf("%s:%d", info.IP, info.Port), "error", err)
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
@@ -287,15 +294,17 @@ func (h *Handler) scheduleStartTimeout(macno string, sysnum uint32, notifyURL, r
 		ctx := logutil.WithTraceID(h.baseCtx, traceID)
 		claimed, err := h.store.CompareAndDelete(ctx, respKey, snapshot)
 		if err != nil {
-			h.logger.WarnContext(ctx, "start.timeout_claim_failed", "macno", macno, "key", respKey, "error", err)
+			h.logs.LimitedContext(ctx, slog.LevelError, "start.timeout_claim_failed", "macno", macno, "key", respKey, "error", err)
 			return
 		}
 		if !claimed {
+			h.logger.DebugContext(ctx, "start.timeout_skipped", "macno", macno, "sysnum", sysnum)
 			// 同流水的重试也可能已覆盖原快照。
 			// redisyun 已收到设备 09C001 应答并删除监控键，无需触发超时回调。
 			return
 		}
 
+		h.logger.WarnContext(ctx, "start.ack_timeout", "macno", macno, "sysnum", sysnum)
 		payloadData := make(map[string]any, len(data)+2)
 		for k, v := range data {
 			payloadData[k] = v
@@ -339,6 +348,7 @@ func (h *Handler) Stop(c *gin.Context) {
 	p := ParseRequestParams(c)
 
 	macno := strings.TrimSpace(p.String("macno", ""))
+	c.Set("macno", macno)
 	sysnum := uint32(p.Uint64("sysnum", 0))
 	notifyURL := strings.TrimSpace(p.String("notify_url", ""))
 	sign := p.String("sign", "")
@@ -351,15 +361,20 @@ func (h *Handler) Stop(c *gin.Context) {
 	unlock := h.lockDevice(macno)
 	defer unlock()
 
-	_ = h.store.SetJSON(ctx, macno+":stop", map[string]any{
+	if err := h.store.SetJSON(ctx, macno+":stop", map[string]any{
 		"_attempt": rand.Text(),
 		"url":      notifyURL,
 		"macno":    macno,
 		"sign":     sign,
-	})
+	}); err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelError, "stop.target_write_failed", "macno", macno, "error", err)
+	}
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
 	if err != nil || !found {
+		if err != nil {
+			h.logs.LimitedContext(ctx, slog.LevelError, "device.lookup_failed", "macno", macno, "error", err)
+		}
 		writeJSON(c, 0, "", "设备不存在")
 		return
 	}
@@ -378,7 +393,7 @@ func (h *Handler) Stop(c *gin.Context) {
 		return
 	}
 	if err := h.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		h.logger.WarnContext(ctx, "stop.send_failed", "macno", macno, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "stop.send_failed", "macno", macno, "error", err)
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
@@ -422,6 +437,7 @@ func (h *Handler) handleMode(c *gin.Context, checkCtime bool) {
 	p := ParseRequestParams(c)
 
 	macno := strings.TrimSpace(p.String("macno", ""))
+	c.Set("macno", macno)
 	if macno == "" {
 		writeJSON(c, 0, "", "参数错误")
 		return
@@ -432,6 +448,9 @@ func (h *Handler) handleMode(c *gin.Context, checkCtime bool) {
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
 	if err != nil || !found {
+		if err != nil {
+			h.logs.LimitedContext(ctx, slog.LevelError, "device.lookup_failed", "macno", macno, "error", err)
+		}
 		writeJSON(c, 0, "", "设备不存在")
 		return
 	}
@@ -458,11 +477,13 @@ func (h *Handler) handleMode(c *gin.Context, checkCtime bool) {
 	// COMPAT: PHP modeSet 不清旧键，此处统一先清旧 :09C6 防止串包；
 	// TODO: 若确认下游不再依赖旧应答回显，可将 modeSet 也改为校验 ctime >= sendTime。
 	ackKey := macno + ":09C6"
-	_ = h.store.Delete(ctx, ackKey)
+	if err := h.store.Delete(ctx, ackKey); err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelError, "ack.clear_failed", "macno", macno, "ack_key", ackKey, "error", err)
+	}
 	sendTime := time.Now().Unix()
 
 	if err := h.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		h.logger.WarnContext(ctx, "mode.send_failed", "macno", macno, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "mode.send_failed", "macno", macno, "error", err)
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
@@ -486,6 +507,7 @@ func (h *Handler) Prescription(c *gin.Context) {
 	p := ParseRequestParams(c)
 
 	macno := strings.TrimSpace(p.String("macno", ""))
+	c.Set("macno", macno)
 	presData := strings.ToUpper(strings.TrimSpace(p.String("prescription_data", "")))
 
 	frame, err := protocol.BuildPrescriptionFrame(macno, presData)
@@ -499,6 +521,9 @@ func (h *Handler) Prescription(c *gin.Context) {
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
 	if err != nil || !found {
+		if err != nil {
+			h.logs.LimitedContext(ctx, slog.LevelError, "device.lookup_failed", "macno", macno, "error", err)
+		}
 		writeJSON(c, 0, "", "设备不存在")
 		return
 	}
@@ -508,11 +533,13 @@ func (h *Handler) Prescription(c *gin.Context) {
 	}
 
 	ackKey := macno + ":09CB"
-	_ = h.store.Delete(ctx, ackKey)
+	if err := h.store.Delete(ctx, ackKey); err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelError, "ack.clear_failed", "macno", macno, "ack_key", ackKey, "error", err)
+	}
 	sendTime := time.Now().Unix()
 
 	if err := h.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		h.logger.WarnContext(ctx, "prescription.send_failed", "macno", macno, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "prescription.send_failed", "macno", macno, "error", err)
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
@@ -533,6 +560,7 @@ func (h *Handler) Amap(c *gin.Context) {
 	p := ParseRequestParams(c)
 
 	macno := strings.TrimSpace(p.String("macno", ""))
+	c.Set("macno", macno)
 	if macno == "" {
 		writeJSON(c, 0, "", "参数错误")
 		return
@@ -543,6 +571,9 @@ func (h *Handler) Amap(c *gin.Context) {
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
 	if err != nil || !found {
+		if err != nil {
+			h.logs.LimitedContext(ctx, slog.LevelError, "device.lookup_failed", "macno", macno, "error", err)
+		}
 		writeJSON(c, 0, "", "设备不存在")
 		return
 	}
@@ -559,10 +590,12 @@ func (h *Handler) Amap(c *gin.Context) {
 
 	// COMPAT: PHP amap 不清旧键，此处先清旧 :09C8 防止读到历史定位结果。
 	ackKey := macno + ":09C8"
-	_ = h.store.Delete(ctx, ackKey)
+	if err := h.store.Delete(ctx, ackKey); err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelError, "ack.clear_failed", "macno", macno, "ack_key", ackKey, "error", err)
+	}
 
 	if err := h.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		h.logger.WarnContext(ctx, "amap.send_failed", "macno", macno, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "amap.send_failed", "macno", macno, "error", err)
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
@@ -581,6 +614,7 @@ func (h *Handler) CheckUpgrade(c *gin.Context) {
 	p := ParseRequestParams(c)
 
 	macno := strings.TrimSpace(p.String("macno", ""))
+	c.Set("macno", macno)
 	version := strings.TrimSpace(p.String("version", "0"))
 	devType := strings.TrimSpace(p.String("dev_type", "0"))
 
@@ -596,6 +630,9 @@ func (h *Handler) CheckUpgrade(c *gin.Context) {
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
 	if err != nil || !found {
+		if err != nil {
+			h.logs.LimitedContext(ctx, slog.LevelError, "device.lookup_failed", "macno", macno, "error", err)
+		}
 		writeJSON(c, 0, "", "设备不存在")
 		return
 	}
@@ -612,11 +649,13 @@ func (h *Handler) CheckUpgrade(c *gin.Context) {
 	}
 
 	ackKey := macno + ":check_update"
-	_ = h.store.Delete(ctx, ackKey)
+	if err := h.store.Delete(ctx, ackKey); err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelError, "ack.clear_failed", "macno", macno, "ack_key", ackKey, "error", err)
+	}
 	sendTime := time.Now().Unix()
 
 	if err := h.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		h.logger.WarnContext(ctx, "check_upgrade.send_failed", "macno", macno, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "check_upgrade.send_failed", "macno", macno, "error", err)
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
@@ -637,6 +676,7 @@ func (h *Handler) Upgrade(c *gin.Context) {
 	p := ParseRequestParams(c)
 
 	macno := strings.TrimSpace(p.String("macno", ""))
+	c.Set("macno", macno)
 	filePath := strings.TrimSpace(p.String("path", ""))
 	callbackURL := strings.TrimSpace(p.String("url", ""))
 	version := strings.TrimSpace(p.String("version", ""))
@@ -792,17 +832,31 @@ func (h *Handler) SendMessage(c *gin.Context) {
 		}
 	}
 
+	c.Set("udid", udid)
 	if udid == "" {
 		writeJSON(c, 0, "", "终端不在线")
 		return
 	}
 
 	term, found, err := h.store.GetTerminalInfo(ctx, udid)
-	if err != nil || !found || time.Now().Unix()-deviceOnlineTTLSeconds > term.Time {
-		writeJSON(c, 0, "", "终端不在线")
+	// 未打开页面时频繁产生无绑定消息，只在 DEBUG 访问日志记录。
+	if err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelError, "sendmessage.redis_failed", "udid", udid, "error", err)
+	} else if !found {
+		c.Set("offline_reason", "binding_missing")
+	} else if age := time.Now().Unix() - term.Time; age > deviceOnlineTTLSeconds {
+		c.Set("offline_reason", "binding_expired")
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "sendmessage.binding_expired", "udid", udid, "age_seconds", age)
+	} else {
+		h.forwardMessage(c, udid, sendPayload, dataStr)
 		return
 	}
+	writeJSON(c, 0, "", "终端不在线")
+}
 
+// forwardMessage 将已确认在线的终端消息提交给消息网关。
+func (h *Handler) forwardMessage(c *gin.Context, udid string, sendPayload any, dataStr string) {
+	ctx := c.Request.Context()
 	envelope := map[string]any{
 		"udid": udid,
 		"data": sendPayload,
@@ -818,7 +872,7 @@ func (h *Handler) SendMessage(c *gin.Context) {
 	}
 
 	if err := h.sender.SendMessage(encoded); err != nil {
-		h.logger.WarnContext(ctx, "sendmessage.udp_failed", "udid", udid, "error", err)
+		h.logs.LimitedContext(ctx, slog.LevelError, "sendmessage.udp_failed", "udid", udid, "error", err)
 		writeJSON(c, 0, dataStr, "发送失败")
 		return
 	}
@@ -849,6 +903,9 @@ func (h *Handler) pollRedisReply(
 	interval time.Duration,
 	match func(map[string]any) bool,
 ) map[string]any {
+	started := time.Now()
+	macno, cmd, _ := strings.Cut(key, ":")
+	var failures, invalid int
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -858,18 +915,36 @@ func (h *Handler) pollRedisReply(
 	for {
 		select {
 		case <-waitCtx.Done():
+			attrs := []any{"macno", macno, "command", cmd, "wait_cost", time.Since(started), "redis_errors", failures, "invalid_replies", invalid}
+			switch {
+			case ctx.Err() != nil:
+				h.logger.InfoContext(ctx, "ack.canceled", attrs...)
+			case failures > 0 || invalid > 0:
+				h.logs.LimitedContext(ctx, slog.LevelError, "ack.lookup_failed", attrs...)
+			case cmd == "09C002":
+				h.logger.InfoContext(ctx, "stop.wait_empty", attrs...)
+			default:
+				h.logs.LimitedContext(ctx, slog.LevelWarn, "ack.timeout", attrs...)
+			}
 			return nil
 		case <-ticker.C:
 			rawStr, ok, err := h.store.GetRaw(waitCtx, key)
+			if err != nil && waitCtx.Err() == nil {
+				failures++
+			}
 			if err != nil || !ok || rawStr == "" {
 				continue
 			}
 			var val map[string]any
 			if err := json.Unmarshal([]byte(rawStr), &val); err != nil || len(val) == 0 {
+				invalid++
 				continue
 			}
 			if match == nil || match(val) {
-				_ = h.store.DeleteIfEqual(waitCtx, key, rawStr)
+				if err := h.store.DeleteIfEqual(waitCtx, key, rawStr); err != nil {
+					h.logs.LimitedContext(ctx, slog.LevelError, "ack.delete_failed", "macno", macno, "ack_key", key, "error", err)
+				}
+				h.logger.DebugContext(ctx, "ack.received", "macno", macno, "command", cmd, "wait_cost", time.Since(started), "redis_errors", failures)
 				return val
 			}
 		}

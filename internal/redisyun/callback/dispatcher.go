@@ -9,7 +9,6 @@ package callback
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -326,7 +325,7 @@ func (d *Dispatcher) execute(job Job) {
 		return
 	}
 	// 忽略回调响应内容。小响应读完后连接可复用，大响应最多读取 4 KiB。
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	d.logs.ObserveCallback(jobCtx, resp, job.Event, job.EventID, job.Body)
 	_ = resp.Body.Close()
 
 	// COMPAT: PHP redisyun.php:123-126 仅判断 curl_exec === false，Go 额外对 HTTP >= 400 计入 CallbackFailed。
@@ -337,7 +336,7 @@ func (d *Dispatcher) execute(job Job) {
 	}
 	succeeded = true
 	d.metrics.CallbackSucceeded.Add(1)
-	d.logs.DebugContext(jobCtx, "callback.succeeded", "trace_cost", traceElapsed(), "http_cost", time.Since(start), "status", resp.StatusCode, "event", job.Event, "url", job.URL)
+	d.logs.DebugContext(jobCtx, "callback.succeeded", "scope", "http", "trace_cost", traceElapsed(), "http_cost", time.Since(start), "status", resp.StatusCode, "event", job.Event, "url", job.URL)
 }
 
 // rewriteURL 将选中的 CBD 或 GZH 回调指向配置的基地址，其他动态目标保留原地址。

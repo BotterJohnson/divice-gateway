@@ -8,15 +8,10 @@ export root PATH="$root/bin:$PATH"
 release=$root/go/releases/test
 mkdir -p "$release" "$root/bin" "$root/web"
 sed -e "s|/opt/szld-go|$root/go|g;s|/data/szld|$root/web|g;s|/opt/szld-swoole/control|$root/bin/control|g;s|/www/server/php/71/bin/php|$root/bin/php|g;s|/etc/systemd/system|$root|g;s|/etc/init.d/php-fpm-71|$root/bin/fpm|g;s/-g nobody/-g root/g" "$(dirname "$0")/switch.sh" >"$release/switch.sh"
+sed "s|/opt/szld-go|$root/go|g" "$(dirname "$0")/szld-go@.service" >"$release/szld-go@.service"
 cd "$release"
-touch gateway swooleyun redisyun szld-go@.service prepare.php "$root/live"
-for f in common/model/DeviceOrder.php api/controller/Index.php api/controller/Device.php common/library/GatewayDelivery.php; do
-    mkdir -p "application/$(dirname "$f")" "$root/web/application/$(dirname "$f")"
-    echo new > "application/$f"
-    if [[ $f != common/library/* ]]; then echo old > "$root/web/application/$f"; fi
-done
-(cd "$root/web" && sha256sum application/*/*/*.php) >legacy.sha256
-for cmd in php fpm; do ln -s /bin/true "$root/bin/$cmd"; done
+touch gateway swooleyun redisyun "$root/live" "$root/go/runtime.env"
+chmod 0600 "$root/go/runtime.env"
 cat >"$root/bin/control" <<'EOF'
 #!/bin/bash
 case $1 in
@@ -45,10 +40,19 @@ bash switch.sh check
 [[ -f $root/live && ! -e runtime.env ]]
 bash switch.sh deploy
 [[ ! -f $root/live && -L $root/go/active ]]
-bash switch.sh rollback
+other=$root/go/releases/second
+mkdir "$other"
+cp switch.sh szld-go@.service gateway swooleyun redisyun "$other/"
+cp "$root/bin/curl" "$root/good"
+echo '[[ $(readlink "$root/go/active") != */second ]] || exit 1' >"$root/bin/curl"
+cat "$root/good" >>"$root/bin/curl"
+if bash "$other/switch.sh" deploy; then exit 1; fi
+[[ $(readlink "$root/go/active") == "$release" && -f $root/go-live ]]
+cp "$root/good" "$root/bin/curl"
+bash "$other/switch.sh" deploy
+[[ $(readlink "$root/go/active") == "$other" ]]
+bash "$other/switch.sh" rollback
 bash switch.sh rollback
 echo 'exit 1' >"$root/bin/curl"
 if bash switch.sh deploy; then exit 1; fi
-[[ -f $root/live && ! -L $root/go/active && ! -e $root/web/application/common/library/GatewayDelivery.php ]]
-cd "$root/web"
-sha256sum -c "$release/legacy.sha256"
+[[ -f $root/live && ! -L $root/go/active ]]

@@ -104,6 +104,7 @@ func normalizeEasySwoolePath(rawPath string) string {
 
 // traceAndAccessLogMiddleware 为每次 HTTP 请求绑定 trace_id（优先沿用 X-Trace-Id）并输出精简访问日志。
 func traceAndAccessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
+	logs := logutil.NewLimiter(logger)
 	return func(c *gin.Context) {
 		start := time.Now()
 		traceID := strings.TrimSpace(c.GetHeader("X-Trace-Id"))
@@ -125,8 +126,16 @@ func traceAndAccessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 			"client_ip", c.ClientIP(),
 			"cost", cost,
 		}
+		for _, key := range []string{"business_code", "macno", "udid", "failure_reason", "offline_reason"} {
+			if value, ok := c.Get(key); ok {
+				attrs = append(attrs, key, value)
+			}
+		}
 		if status >= 500 {
 			logger.ErrorContext(ctx, "http.request", attrs...)
+		} else if _, failed := c.Get("failure_reason"); failed && c.GetString("offline_reason") == "" {
+			logs.LimitedContext(ctx, slog.LevelWarn, "http.business_failed", attrs...)
+			logger.DebugContext(ctx, "http.request", attrs...)
 		} else if status >= 400 || cost >= 2*time.Second {
 			logger.WarnContext(ctx, "http.request", attrs...)
 		} else {

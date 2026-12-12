@@ -72,8 +72,11 @@ func TestProdLogRawShortLogonFrames(t *testing.T) {
 			}
 
 			payload, mtype, short := protocol.ParseLogon(raw, hdr)
-			if !short {
-				t.Fatalf("46 字节无 CCID 登录包应标记 shortPacket=true")
+			if short {
+				t.Fatal("46 字节无 CCID 登录帧的基础字段完整")
+			}
+			if payload["ccid"] != "" {
+				t.Fatalf("ccid = %q，期望空字符串", payload["ccid"])
 			}
 			if mtype != tc.wantMType || payload["mtype"] != tc.wantMType {
 				t.Fatalf("mtype 不匹配: got=%q want=%q", mtype, tc.wantMType)
@@ -107,7 +110,7 @@ func TestProdLogRawShortLogonFrames(t *testing.T) {
 				defer mu.Unlock()
 				for _, cb := range *captured {
 					if cb.Path == "/api/device/notify/type/logon" && cb.Values.Get("macno") == tc.wantMacNo {
-						return true
+						return cb.Values.Has("ccid") && cb.Values.Get("ccid") == ""
 					}
 				}
 				return false
@@ -192,7 +195,7 @@ func TestProdLogReplayAllEventTypes(t *testing.T) {
 		body := []byte{
 			0x01,                   // 子类型 1
 			0x00, 0x00, 0x00, 0x00, // sysnum = 0
-			0xA0,                   // stop_type = "A0"
+			0xA0, // stop_type = "A0"
 		}
 		pkt := buildDevicePacket(0x06, macno, 0x09, 0xC1, body)
 		reply := sendUDPAndReadReply(t, srv.Addr(), pkt)

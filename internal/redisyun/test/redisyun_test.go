@@ -263,6 +263,56 @@ func TestLogonAndHeartbeatFlow(t *testing.T) {
 	}
 }
 
+// TestCombinedLogonAndHeartbeat 验证同一数据报的登录与心跳按顺序 ACK，并分别投递回调。
+func TestCombinedLogonAndHeartbeat(t *testing.T) {
+	srv, _, captured, mu, _ := newTestEnv(t, false, false)
+	const macno = "0862813083763345"
+	logonBody := make([]byte, 26)
+	binary.BigEndian.PutUint16(logonBody[2:4], 0x8003)
+	logon := buildDevicePacket(0x06, macno, 0x09, 0x01, logonBody)
+	beatBody := make([]byte, 65)
+	beatBody[8] = 9
+	beat := buildDevicePacket(0x06, macno, 0x09, 0x02, beatBody)
+
+	conn, err := net.DialUDP("udp4", nil, srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(append(logon, beat...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 128)
+	for _, cmd := range []string{"0901", "0902"} {
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("等待 %s 应答: %v", cmd, err)
+		}
+		hdr, err := protocol.ParseFrameHeader(buf[:n])
+		if err != nil || !hdr.CRCMatch || hdr.CmdHex != cmd {
+			t.Fatalf("%s 应答异常: %x, err=%v", cmd, buf[:n], err)
+		}
+	}
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		var sawLogon, sawBeat bool
+		for _, cb := range *captured {
+			switch cb.Path {
+			case "/api/device/notify/type/logon":
+				sawLogon = cb.Values.Get("mtype") == "8003" && cb.Values.Has("ccid") && cb.Values.Get("ccid") == ""
+			case "/api/device/notify/type/beat":
+				sawBeat = cb.Values.Get("macno") == macno
+			}
+		}
+		return sawLogon && sawBeat
+	}, "等待无 CCID 登录和心跳回调")
+}
+
 // TestOnlineReplyAndRelay 验证交易应答的回调和 ACK，以及中转下行使用主 UDP 源端口。
 func TestOnlineReplyAndRelay(t *testing.T) {
 	srv, mr, captured, mu, _ := newTestEnv(t, false, true)

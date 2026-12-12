@@ -36,6 +36,7 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 	defer sender.Close()
 
 	httpCli := httpclient.New(httpclient.Config{
+		Logger:             logger,
 		LocalLoopbackHosts: cfg.LocalLoopbackHosts,
 		MaxFirmwareBytes:   cfg.OTAMaxFWBytes,
 	})
