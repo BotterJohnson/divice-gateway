@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2150,4 +2151,574 @@ func TestRelayMode(t *testing.T) {
 	if errs := env.device.errors(); len(errs) != 0 {
 		t.Fatalf("设备模拟器异常: %v", errs)
 	}
+}
+
+// TestUpgradeTaskIDPropagationAndLegacyCompat 验证可选 task_id 透传到所有成功与失败回调，且旧请求保持兼容。
+func TestUpgradeTaskIDPropagationAndLegacyCompat(t *testing.T) {
+	t.Run("成功与旧请求兼容", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{chunkTimeout: 3 * time.Second})
+		env.onlineDevice(t, testMacNo)
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			env.device.writeUpdate(frame.MacNo, 0, int(frame.Payload[0]))
+		})
+
+		withIDCB := env.callbackURL("/callback/ota-with-id")
+		resp := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {withIDCB},
+			"version": {"1234"},
+			"task_id": {"task-ok-1"},
+		})
+		if resp.stringCode() != "1" {
+			t.Fatalf("携带 task_id 升级应接单, code=%s msg=%q", resp.Code, resp.Msg)
+		}
+		hit := env.callbacks.wait(t, "/callback/ota-with-id", 5*time.Second)
+		if hit.Values.Get("code") != "1" || hit.Values.Get("msg") != "升级成功" || hit.Values.Get("task_id") != "task-ok-1" {
+			t.Fatalf("成功回调未透传 task_id: %s", hit.Body)
+		}
+
+		legacyCB := env.callbackURL("/callback/ota-legacy")
+		resp = env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {legacyCB},
+			"version": {"1234"},
+		})
+		if resp.stringCode() != "1" {
+			t.Fatalf("旧请求升级应接单, code=%s msg=%q", resp.Code, resp.Msg)
+		}
+		legacyHit := env.callbacks.wait(t, "/callback/ota-legacy", 5*time.Second)
+		if legacyHit.Values.Get("code") != "1" || legacyHit.Values.Has("task_id") {
+			t.Fatalf("旧请求成功回调不应包含 task_id: %s", legacyHit.Body)
+		}
+	})
+
+	t.Run("分块失败透传 task_id", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{chunkTimeout: 3 * time.Second})
+		env.onlineDevice(t, testMacNo)
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			env.device.writeUpdate(frame.MacNo, 3, int(frame.Payload[0]))
+		})
+
+		cb := env.callbackURL("/callback/ota-chunk-fail")
+		resp := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {cb},
+			"version": {"1234"},
+			"task_id": {"task-chunk-fail"},
+		})
+		if resp.stringCode() != "1" {
+			t.Fatalf("升级应接单, code=%s msg=%q", resp.Code, resp.Msg)
+		}
+		hit := env.callbacks.wait(t, "/callback/ota-chunk-fail", 5*time.Second)
+		if hit.Values.Get("code") != "0" || hit.Values.Get("msg") != "升级失败" || hit.Values.Get("task_id") != "task-chunk-fail" {
+			t.Fatalf("分块失败回调未透传 task_id: %s", hit.Body)
+		}
+	})
+
+	t.Run("下载失败透传 task_id 并释放席位", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{chunkTimeout: 3 * time.Second})
+		env.onlineDevice(t, testMacNo)
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			env.device.writeUpdate(frame.MacNo, 0, int(frame.Payload[0]))
+		})
+
+		dlFailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(dlFailSrv.Close)
+
+		cb := env.callbackURL("/callback/ota-dl-fail")
+		resp := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {dlFailSrv.URL + "/broken.bin"},
+			"url":     {cb},
+			"version": {"1234"},
+			"task_id": {"task-dl-fail"},
+		})
+		if resp.stringCode() != "1" {
+			t.Fatalf("HEAD 200 后应接单, code=%s msg=%q", resp.Code, resp.Msg)
+		}
+		hit := env.callbacks.wait(t, "/callback/ota-dl-fail", 5*time.Second)
+		if hit.Values.Get("code") != "0" || hit.Values.Get("msg") != "升级失败" || hit.Values.Get("task_id") != "task-dl-fail" {
+			t.Fatalf("下载失败回调未透传 task_id: %s", hit.Body)
+		}
+
+		retryCB := env.callbackURL("/callback/ota-dl-retry")
+		retry := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {retryCB},
+			"version": {"1234"},
+			"task_id": {"task-dl-retry"},
+		})
+		if retry.stringCode() != "1" {
+			t.Fatalf("下载失败后设备席位应释放并可重提, code=%s msg=%q", retry.Code, retry.Msg)
+		}
+		retryHit := env.callbacks.wait(t, "/callback/ota-dl-retry", 5*time.Second)
+		if retryHit.Values.Get("code") != "1" || retryHit.Values.Get("task_id") != "task-dl-retry" {
+			t.Fatalf("重提升级回调异常: %s", retryHit.Body)
+		}
+	})
+
+	t.Run("HEAD 404 透传 task_id 并兼容旧请求", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{})
+		env.onlineDevice(t, testMacNo)
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			env.device.writeUpdate(frame.MacNo, 0, int(frame.Payload[0]))
+		})
+
+		cbWithID := env.callbackURL("/callback/ota-404-id")
+		resp := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/missing.bin"},
+			"url":     {cbWithID},
+			"version": {"1234"},
+			"task_id": {"task-404-1"},
+		})
+		if resp.numericCode(t) != 0 || resp.Msg != "文件不存在" {
+			t.Fatalf("HEAD 404 响应异常: code=%s msg=%q", resp.Code, resp.Msg)
+		}
+		hit := env.callbacks.wait(t, "/callback/ota-404-id", 2*time.Second)
+		if hit.Values.Get("code") != "0" || hit.Values.Get("msg") != "升级失败" || hit.Values.Get("task_id") != "task-404-1" {
+			t.Fatalf("HEAD 404 回调未透传 task_id: %s", hit.Body)
+		}
+
+		cbLegacy := env.callbackURL("/callback/ota-404-legacy")
+		resp = env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/missing.bin"},
+			"url":     {cbLegacy},
+			"version": {"1234"},
+		})
+		if resp.numericCode(t) != 0 || resp.Msg != "文件不存在" {
+			t.Fatalf("旧请求 HEAD 404 响应异常: code=%s msg=%q", resp.Code, resp.Msg)
+		}
+		legacyHit := env.callbacks.wait(t, "/callback/ota-404-legacy", 2*time.Second)
+		if legacyHit.Values.Get("code") != "0" || legacyHit.Values.Has("task_id") {
+			t.Fatalf("旧请求 HEAD 404 回调不应包含 task_id: %s", legacyHit.Body)
+		}
+
+		okCB := env.callbackURL("/callback/ota-404-after")
+		okResp := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {okCB},
+			"version": {"1234"},
+			"task_id": {"task-after-404"},
+		})
+		if okResp.stringCode() != "1" {
+			t.Fatalf("HEAD 404 后席位应释放并允许新任务, code=%s msg=%q", okResp.Code, okResp.Msg)
+		}
+		okHit := env.callbacks.wait(t, "/callback/ota-404-after", 5*time.Second)
+		if okHit.Values.Get("code") != "1" || okHit.Values.Get("task_id") != "task-after-404" {
+			t.Fatalf("后续升级回调异常: %s", okHit.Body)
+		}
+	})
+
+	t.Run("协程池满透传 task_id 并释放被拒设备席位", func(t *testing.T) {
+		const (
+			busyMac = "0862813083763411"
+			fullMac = "0862813083763412"
+		)
+		env := newTestEnv(t, envOptions{maxWorkers: 1, chunkTimeout: 5 * time.Second})
+		env.onlineDevice(t, busyMac)
+		env.onlineDevice(t, fullMac)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var startOnce, releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(closeRelease)
+
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			if frame.MacNo == busyMac && binary.BigEndian.Uint32(frame.Payload[3:7]) == 0 {
+				startOnce.Do(func() { close(started) })
+				select {
+				case <-release:
+				case <-time.After(10 * time.Second):
+				}
+			}
+			env.device.writeUpdate(frame.MacNo, 0, int(frame.Payload[0]))
+		})
+
+		first := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {busyMac},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {env.callbackURL("/callback/ota-pool-busy")},
+			"version": {"1234"},
+			"task_id": {"task-pool-busy"},
+		})
+		if first.stringCode() != "1" {
+			t.Fatalf("首个升级应接单, code=%s msg=%q", first.Code, first.Msg)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("首个升级未开始")
+		}
+
+		rejected := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {fullMac},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {env.callbackURL("/callback/ota-pool-full")},
+			"version": {"1234"},
+			"task_id": {"task-pool-full"},
+		})
+		if rejected.numericCode(t) != 0 || !strings.Contains(rejected.Msg, "任务池已满") {
+			t.Fatalf("池满应拒单, code=%s msg=%q", rejected.Code, rejected.Msg)
+		}
+		fullHit := env.callbacks.wait(t, "/callback/ota-pool-full", 2*time.Second)
+		if fullHit.Values.Get("code") != "0" || fullHit.Values.Get("msg") != "升级失败" || fullHit.Values.Get("task_id") != "task-pool-full" {
+			t.Fatalf("池满回调未透传 task_id: %s", fullHit.Body)
+		}
+
+		closeRelease()
+		busyHit := env.callbacks.wait(t, "/callback/ota-pool-busy", 5*time.Second)
+		if busyHit.Values.Get("code") != "1" || busyHit.Values.Get("task_id") != "task-pool-busy" {
+			t.Fatalf("进行中任务回调异常: %s", busyHit.Body)
+		}
+
+		// 等待首个 worker 退出协程池后，被拒设备应可立即再次接单。
+		waitFor(t, 2*time.Second, func() bool {
+			resp := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+				"macno":   {fullMac},
+				"path":    {env.httpSrv.URL + "/firmware.bin"},
+				"url":     {env.callbackURL("/callback/ota-pool-retry")},
+				"version": {"1234"},
+				"task_id": {"task-pool-retry"},
+			})
+			return resp.stringCode() == "1"
+		}, "池空闲后被拒设备可重新接单")
+		retryHit := env.callbacks.wait(t, "/callback/ota-pool-retry", 5*time.Second)
+		if retryHit.Values.Get("code") != "1" || retryHit.Values.Get("task_id") != "task-pool-retry" {
+			t.Fatalf("池满释放后重提回调异常: %s", retryHit.Body)
+		}
+	})
+}
+
+// TestUpgradeReserveBeforeHeadRejectsSameDevice 验证先保留同设备唯一席位再执行 HEAD，
+// 同设备在 HEAD 预检或升级进行中收到的重复请求（即使文件不存在）直接拒单且不触发 HEAD 与失败回调。
+func TestUpgradeReserveBeforeHeadRejectsSameDevice(t *testing.T) {
+	t.Run("HEAD 预检期间拒绝同设备请求且不误发失败回调", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{chunkTimeout: 3 * time.Second})
+		env.onlineDevice(t, testMacNo)
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			env.device.writeUpdate(frame.MacNo, 0, int(frame.Payload[0]))
+		})
+
+		headStarted := make(chan struct{})
+		releaseHead := make(chan struct{})
+		var startOnce, releaseOnce sync.Once
+		closeReleaseHead := func() { releaseOnce.Do(func() { close(releaseHead) }) }
+		t.Cleanup(closeReleaseHead)
+
+		var missingHeadCount atomic.Int32
+		fwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/slow.bin":
+				if r.Method == http.MethodHead {
+					startOnce.Do(func() { close(headStarted) })
+					select {
+					case <-releaseHead:
+					case <-r.Context().Done():
+						return
+					}
+					w.Header().Set("Content-Length", strconv.Itoa(len(env.firmware)))
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(env.firmware)))
+				_, _ = w.Write(env.firmware)
+			case "/missing.bin":
+				missingHeadCount.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(fwSrv.Close)
+
+		firstCh := env.postAsync("/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {fwSrv.URL + "/slow.bin"},
+			"url":     {env.callbackURL("/callback/ota-head-primary")},
+			"version": {"1234"},
+			"task_id": {"task-head-primary"},
+		})
+
+		select {
+		case <-headStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("首个升级未进入 HEAD 阶段")
+		}
+
+		// 首个请求仍在 HEAD 时，同设备携带不存在文件的请求必须先被互斥拒绝。
+		dup := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {fwSrv.URL + "/missing.bin"},
+			"url":     {env.callbackURL("/callback/ota-head-dup")},
+			"version": {"1234"},
+			"task_id": {"task-head-dup"},
+		})
+		if dup.numericCode(t) != 0 || !strings.Contains(dup.Msg, "正在升级中") {
+			t.Fatalf("HEAD 期间同设备重复请求应被互斥拒绝, code=%s msg=%q", dup.Code, dup.Msg)
+		}
+		if got := missingHeadCount.Load(); got != 0 {
+			t.Fatalf("被拒的同设备请求不应发起 HEAD, 实际请求 %d 次", got)
+		}
+
+		time.Sleep(150 * time.Millisecond)
+		if count := env.callbacks.count("/callback/ota-head-dup"); count != 0 {
+			t.Fatalf("同设备拒单不应触发失败回调, 实际 %d 次", count)
+		}
+
+		closeReleaseHead()
+		firstRes := <-firstCh
+		if firstRes.err != nil || firstRes.envelope.stringCode() != "1" {
+			t.Fatalf("首个升级放行 HEAD 后应接单成功: err=%v resp=%+v", firstRes.err, firstRes.envelope)
+		}
+		primaryHit := env.callbacks.wait(t, "/callback/ota-head-primary", 5*time.Second)
+		if primaryHit.Values.Get("code") != "1" || primaryHit.Values.Get("task_id") != "task-head-primary" {
+			t.Fatalf("首个升级成功回调异常: %s", primaryHit.Body)
+		}
+		if count := env.callbacks.count("/callback/ota-head-dup"); count != 0 {
+			t.Fatalf("被拒请求最终仍不得触发回调, 实际 %d 次", count)
+		}
+	})
+
+	t.Run("运行中任务拒绝同设备无效文件请求且不误发失败回调", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{chunkTimeout: 5 * time.Second})
+		env.onlineDevice(t, testMacNo)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var startOnce, releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(closeRelease)
+
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			if binary.BigEndian.Uint32(frame.Payload[3:7]) == 0 {
+				startOnce.Do(func() { close(started) })
+				select {
+				case <-release:
+				case <-time.After(10 * time.Second):
+				}
+			}
+			env.device.writeUpdate(frame.MacNo, 0, int(frame.Payload[0]))
+		})
+
+		var missingHeadCount atomic.Int32
+		missingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			missingHeadCount.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(missingSrv.Close)
+
+		first := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {env.callbackURL("/callback/ota-run-primary")},
+			"version": {"1234"},
+			"task_id": {"task-run-primary"},
+		})
+		if first.stringCode() != "1" {
+			t.Fatalf("首个升级应接单, code=%s msg=%q", first.Code, first.Msg)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("首个升级未开始分块下发")
+		}
+
+		dup := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {missingSrv.URL + "/missing.bin"},
+			"url":     {env.callbackURL("/callback/ota-run-dup")},
+			"version": {"1234"},
+			"task_id": {"task-run-dup"},
+		})
+		if dup.numericCode(t) != 0 || !strings.Contains(dup.Msg, "正在升级中") {
+			t.Fatalf("升级进行中同设备无效文件请求应直接报正在升级中, code=%s msg=%q", dup.Code, dup.Msg)
+		}
+		if got := missingHeadCount.Load(); got != 0 {
+			t.Fatalf("被拒请求不应触发 HEAD, 实际 %d 次", got)
+		}
+
+		time.Sleep(150 * time.Millisecond)
+		if count := env.callbacks.count("/callback/ota-run-dup"); count != 0 {
+			t.Fatalf("同设备拒单误发失败回调: %d 次", count)
+		}
+
+		closeRelease()
+		hit := env.callbacks.wait(t, "/callback/ota-run-primary", 5*time.Second)
+		if hit.Values.Get("code") != "1" || hit.Values.Get("task_id") != "task-run-primary" {
+			t.Fatalf("运行中任务回调异常: %s", hit.Body)
+		}
+	})
+}
+
+// TestUpgradeShutdownAndAbnormalRelease 验证关停中断 HEAD、关停后拒单与客户端取消请求时的异常释放。
+func TestUpgradeShutdownAndAbnormalRelease(t *testing.T) {
+	t.Run("HEAD 阶段关停中止预检并透传 task_id 失败回调", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{})
+		env.onlineDevice(t, testMacNo)
+
+		headStarted := make(chan struct{})
+		var startOnce sync.Once
+		slowHeadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			startOnce.Do(func() { close(headStarted) })
+			<-r.Context().Done()
+		}))
+		t.Cleanup(slowHeadSrv.Close)
+
+		reqCh := env.postAsync("/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {slowHeadSrv.URL + "/slow.bin"},
+			"url":     {env.callbackURL("/callback/ota-close-head")},
+			"version": {"1234"},
+			"task_id": {"task-close-head"},
+		})
+
+		select {
+		case <-headStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("升级请求未进入 HEAD 阶段")
+		}
+
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := env.otaMgr.Close(closeCtx); err != nil {
+			t.Fatalf("HEAD 阶段关停 OTA 管理器失败: %v", err)
+		}
+
+		res := <-reqCh
+		if res.err != nil {
+			t.Fatalf("关停中断 HEAD 时 HTTP 请求异常: %v", res.err)
+		}
+		if res.envelope.numericCode(t) != 0 || !strings.Contains(res.envelope.Msg, "正在关停") {
+			t.Fatalf("关停中断 HEAD 应返回停机拒绝, code=%s msg=%q", res.envelope.Code, res.envelope.Msg)
+		}
+
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer drainCancel()
+		if err := env.handler.Close(drainCtx); err != nil {
+			t.Fatalf("排空拒单回调失败: %v", err)
+		}
+
+		hit := env.callbacks.wait(t, "/callback/ota-close-head", 2*time.Second)
+		if hit.Values.Get("code") != "0" || hit.Values.Get("msg") != "升级失败" || hit.Values.Get("task_id") != "task-close-head" {
+			t.Fatalf("HEAD 阶段关停回调内容异常: %s", hit.Body)
+		}
+	})
+
+	t.Run("关停后请求直接拒绝且不发起 HEAD", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{})
+		env.onlineDevice(t, testMacNo)
+
+		var headCount atomic.Int32
+		fwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			headCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(fwSrv.Close)
+
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := env.otaMgr.Close(closeCtx); err != nil {
+			t.Fatalf("关停 OTA 管理器失败: %v", err)
+		}
+
+		resp := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {fwSrv.URL + "/firmware.bin"},
+			"url":     {env.callbackURL("/callback/ota-after-close")},
+			"version": {"1234"},
+			"task_id": {"task-after-close"},
+		})
+		if resp.numericCode(t) != 0 || !strings.Contains(resp.Msg, "正在关停") {
+			t.Fatalf("关停后应直接拒单, code=%s msg=%q", resp.Code, resp.Msg)
+		}
+		if got := headCount.Load(); got != 0 {
+			t.Fatalf("关停后拒单不应发起 HEAD, 实际 %d 次", got)
+		}
+		hit := env.callbacks.wait(t, "/callback/ota-after-close", 2*time.Second)
+		if hit.Values.Get("code") != "0" || hit.Values.Get("msg") != "升级失败" || hit.Values.Get("task_id") != "task-after-close" {
+			t.Fatalf("关停后拒单回调异常: %s", hit.Body)
+		}
+	})
+
+	t.Run("客户端取消 HEAD 请求后释放设备席位", func(t *testing.T) {
+		env := newTestEnv(t, envOptions{chunkTimeout: 3 * time.Second})
+		env.onlineDevice(t, testMacNo)
+		env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
+			env.device.writeUpdate(frame.MacNo, 0, int(frame.Payload[0]))
+		})
+
+		headStarted := make(chan struct{})
+		var startOnce sync.Once
+		slowHeadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			startOnce.Do(func() { close(headStarted) })
+			<-r.Context().Done()
+		}))
+		t.Cleanup(slowHeadSrv.Close)
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		form := url.Values{
+			"macno":   {testMacNo},
+			"path":    {slowHeadSrv.URL + "/abort.bin"},
+			"url":     {env.callbackURL("/callback/ota-client-abort")},
+			"version": {"1234"},
+			"task_id": {"task-client-abort"},
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, env.apiSrv.URL+"/api/shouhuojictl/upgrade", strings.NewReader(form.Encode()))
+		if err != nil {
+			t.Fatalf("构造取消测试请求失败: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		reqDone := make(chan error, 1)
+		go func() {
+			resp, doErr := env.client.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			reqDone <- doErr
+		}()
+
+		select {
+		case <-headStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("取消测试请求未进入 HEAD 阶段")
+		}
+		cancelReq()
+		<-reqDone
+
+		abortHit := env.callbacks.wait(t, "/callback/ota-client-abort", 2*time.Second)
+		if abortHit.Values.Get("code") != "0" || abortHit.Values.Get("task_id") != "task-client-abort" {
+			t.Fatalf("客户端取消 HEAD 回调异常: %s", abortHit.Body)
+		}
+
+		// 客户端异常断开后设备席位必须已释放，同设备可立即重新升级。
+		next := env.post(t, "/api/shouhuojictl/upgrade", url.Values{
+			"macno":   {testMacNo},
+			"path":    {env.httpSrv.URL + "/firmware.bin"},
+			"url":     {env.callbackURL("/callback/ota-after-abort")},
+			"version": {"1234"},
+			"task_id": {"task-after-abort"},
+		})
+		if next.stringCode() != "1" {
+			t.Fatalf("客户端取消 HEAD 后席位未释放, code=%s msg=%q", next.Code, next.Msg)
+		}
+		okHit := env.callbacks.wait(t, "/callback/ota-after-abort", 5*time.Second)
+		if okHit.Values.Get("code") != "1" || okHit.Values.Get("task_id") != "task-after-abort" {
+			t.Fatalf("恢复后升级回调异常: %s", okHit.Body)
+		}
+	})
 }

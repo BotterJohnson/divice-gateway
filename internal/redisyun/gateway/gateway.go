@@ -1,9 +1,11 @@
-// 本文件负责组装 redisyun 的存储、异步回调、业务处理器与 UDP 服务并管理其生命周期。
+// 本文件负责组装 redisyun 的存储、异步回调、可靠待投队列、业务处理器与 UDP 服务并管理其生命周期。
 package gateway
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"sync"
 
 	"gateway-szld/internal/logutil"
 	"gateway-szld/internal/redisyun/callback"
@@ -28,19 +30,21 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 }
 
 // StartServer 组装各子模块并启动 UDP 监听，便于生产运行与集成测试。
-// 成功后，回调分发器由返回的服务在 Shutdown 中关闭；调用方需提供独立的排空上下文。
-// 若 UDP 启动失败，本函数负责关闭已创建的分发器。
+// 成功后，回调分发器与待投队列由返回的服务在 Shutdown 中关闭；调用方需提供独立的排空上下文。
+// 若 UDP 启动失败，本函数负责关闭已创建的分发器和待投队列。
 func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) (*udp.Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if st == nil {
+		return nil, errors.New("redisyun 启动需要 Redis 存储")
+	}
 
 	logs := logutil.NewLimiter(logger)
 	m := &metrics.Metrics{} // 维护 记录收包 等信息
-	if st != nil {
-		st.SetMetrics(m)
-	}
-	cb := callback.NewDispatcher(callback.Config{
+	st.SetMetrics(m)
+
+	cbCfg := callback.Config{
 		CallbackURL:            cfg.CallbackURL,
 		CallbackHost:           cfg.CallbackHost,
 		CallbackDialTimeout:    cfg.CallbackDialTimeout,
@@ -52,11 +56,43 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		HeartbeatQueueSize:     cfg.HeartbeatQueueSize,
 		HeartbeatWorkers:       cfg.HeartbeatWorkers,
 		LocalLoopbackHosts:     cfg.LocalLoopbackHosts,
-	}, logs, m) // 定义回调器
+		OutboxWorkers:          cfg.OutboxWorkers,
+		OutboxPollInterval:     cfg.OutboxPollInterval,
+		OutboxLeaseTTL:         cfg.OutboxLeaseTTL,
+		OutboxRetention:        cfg.OutboxRetention,
+		OutboxDedupeTTL:        cfg.OutboxDedupeTTL,
+		OutboxRetryBase:        cfg.OutboxRetryBase,
+		OutboxRetryMax:         cfg.OutboxRetryMax,
+		OutboxMaxAttempts:      cfg.OutboxMaxAttempts,
+		OutboxMaxPending:       cfg.OutboxMaxPending,
+		OutboxWakeQueue:        cfg.OutboxWakeQueue,
+	}
+	cb := callback.NewDispatcher(cbCfg, logs, m) // 定义回调器
+	outbox := callback.NewOutbox(cbCfg, st, logs, m)
 
 	h := handler.NewHandler(handler.Config{
 		EchoUnknownPacket: cfg.EchoUnknownPacket,
-	}, st, cb, logger, logs, m) // 定义处理器
+	}, st, cb, outbox, logger, logs, m) // 定义处理器
+
+	// 回调通道与待投队列共用关停期限并发排空，避免一方耗尽期限后另一方被迫中断。
+	onDrain := func(drainCtx context.Context) error {
+		var (
+			wg        sync.WaitGroup
+			outboxErr error
+			cbErr     error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			outboxErr = outbox.Close(drainCtx)
+		}()
+		go func() {
+			defer wg.Done()
+			cbErr = cb.Close(drainCtx)
+		}()
+		wg.Wait()
+		return errors.Join(outboxErr, cbErr)
+	}
 
 	srv, err := udp.StartServer(ctx, udp.Config{
 		UDPAddr:           cfg.UDPAddr,
@@ -72,8 +108,9 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		ShardQueueSize:    cfg.ShardQueueSize,
 		EchoUnknownPacket: cfg.EchoUnknownPacket,
 		ShutdownTimeout:   cfg.ShutdownTimeout,
-	}, h, logger, logs, m, cb.Close) // 启动udp 并 传入参数
+	}, h, logger, logs, m, onDrain) // 启动udp 并 传入参数
 	if err != nil {
+		_ = outbox.Close(context.Background())
 		_ = cb.Close(context.Background())
 		return nil, err
 	}

@@ -28,6 +28,14 @@ type Metrics struct {
 	CallbackDroppedCrit    atomic.Uint64 // 固定或动态高优队列已满时拒绝的任务数。
 	CallbackDroppedBeat    atomic.Uint64 // 三条心跳队列已满时拒绝的任务总数。
 	CallbackDroppedQuota   atomic.Uint64 // 动态目标占用的待处理配额用尽时的拒绝数。
+
+	CallbackDurableSaved         atomic.Uint64 // 成功写入 DB0 待投队列的交易回调数。
+	CallbackDurableDuplicates    atomic.Uint64 // 事件 ID 已排队或已投递而跳过重复写入的次数。
+	CallbackDurablePersistFailed atomic.Uint64 // 待投记录写入失败、回落到内存队列或依赖开机监控兜底的次数。
+	CallbackDurableSucceeded     atomic.Uint64 // 待投记录完成 HTTP 投递并从队列移除的次数。
+	CallbackDurableRetried       atomic.Uint64 // 待投记录投递失败后安排重试的次数。
+	CallbackDurableDead          atomic.Uint64 // 超过最大尝试次数而转入死信队列的次数。
+	CallbackDurableSkipped       atomic.Uint64 // 按回调改写规则跳过目标的待投记录数，已从队列移除。
 }
 
 // Snapshot 是指标的只读快照。
@@ -56,6 +64,14 @@ type Snapshot struct {
 	CallbackDroppedCrit    uint64
 	CallbackDroppedBeat    uint64
 	CallbackDroppedQuota   uint64
+
+	CallbackDurableSaved         uint64
+	CallbackDurableDuplicates    uint64
+	CallbackDurablePersistFailed uint64
+	CallbackDurableSucceeded     uint64
+	CallbackDurableRetried       uint64
+	CallbackDurableDead          uint64
+	CallbackDurableSkipped       uint64
 }
 
 // Snapshot 返回当前所有指标的一致性读值。
@@ -85,5 +101,13 @@ func (m *Metrics) Snapshot() Snapshot {
 		CallbackDroppedCrit:    m.CallbackDroppedCrit.Load(),
 		CallbackDroppedBeat:    m.CallbackDroppedBeat.Load(),
 		CallbackDroppedQuota:   m.CallbackDroppedQuota.Load(),
+
+		CallbackDurableSaved:         m.CallbackDurableSaved.Load(),
+		CallbackDurableDuplicates:    m.CallbackDurableDuplicates.Load(),
+		CallbackDurablePersistFailed: m.CallbackDurablePersistFailed.Load(),
+		CallbackDurableSucceeded:     m.CallbackDurableSucceeded.Load(),
+		CallbackDurableRetried:       m.CallbackDurableRetried.Load(),
+		CallbackDurableDead:          m.CallbackDurableDead.Load(),
+		CallbackDurableSkipped:       m.CallbackDurableSkipped.Load(),
 	}
 }

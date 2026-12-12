@@ -76,6 +76,29 @@ go run ./cmd/redisyun
 
 默认回调连接超时为 5 秒、总请求超时为 8 秒，由代码设置。队列满时拒绝本次入队并写限流日志。分发器发送失败会记录结果，业务层未配置自动重试。正常停机先停止收包，随后排空 UDP 分片，再排空 HTTP 回调。两个阶段共用 10 秒期限，超时后会取消对应工作并等待 worker 退出。
 
+### 交易回调可靠补投
+
+09C0 开机成功、09C0 停机完成和 09C1 停机通知不再直接进入内存队列：先由 Lua 在 DB0 原子写入待投记录，开机成功场景在同一脚本内删除 `{macno}:response_{sysnum}`，因此监控键只会在记录落库后消失。登录、心跳、模式、升级查询等普通回调仍走原有内存队列，行为不变。
+
+| 配置项 | 程序默认值 | 用途 |
+| --- | --- | --- |
+| `REDISYUN_OUTBOX_WORKERS` | `max(2, REDISYUN_CRITICAL_WORKERS / 4)` | 投递协程数，限制同一下游并发。 |
+| `REDISYUN_OUTBOX_POLL_MS` | `500` | 认领到期记录的轮询间隔；新记录另有即时唤醒。 |
+| `REDISYUN_OUTBOX_LEASE_SECONDS` | `30` | 单条记录的处理租约，短于两倍回调总超时会被自动抬高。 |
+| `REDISYUN_OUTBOX_RETRY_BASE_MS` | `1000` | 首次失败后的重试间隔。 |
+| `REDISYUN_OUTBOX_RETRY_MAX_SECONDS` | `300` | 重试间隔上限。 |
+| `REDISYUN_OUTBOX_MAX_ATTEMPTS` | `20` | 单条记录最大投递次数，`0` 表示不限。 |
+| `REDISYUN_OUTBOX_MAX_PENDING` | `100000` | 待投队列数量上限。 |
+| `REDISYUN_OUTBOX_RETENTION_HOURS` | `168` | 待投与死信记录的保留时长。 |
+| `REDISYUN_OUTBOX_DEDUPE_HOURS` | `24` | 成功投递后去重标记的保留时长。 |
+| `REDISYUN_OUTBOX_WAKE_QUEUE` | `256` | 本地唤醒通道容量，满时由轮询兜底。 |
+
+DB0 键结构：`redisyun:cb:pending`（ZSET，成员为事件 ID、分值为下次可投递毫秒时间）、`redisyun:cb:job:{eventID}`（记录 JSON）、`redisyun:cb:lease:{eventID}`（处理租约）、`redisyun:cb:done:{eventID}`（去重标记）、`redisyun:cb:dead`（死信 ZSET）。可直接用 `ZCARD redisyun:cb:pending` 观测积压，用 `ZRANGE redisyun:cb:dead 0 -1` 查看死信。
+
+投递请求附加 `X-Gateway-Event-Id`，由事件名、机号、系统流水、设备流水、状态和原始目标主机（含端口）等组成。新下发的指令在回调目标中保存 `_attempt`，并将其追加到事件 ID，便于同一订单续开。09C1 使用最近一次开机标识，两个平台分别去重。旧缓存无标识时仍使用原格式。重试和重启补投沿用首次入队的事件 ID 与 `X-Gateway-Created-Ms`。设备本身不回传下发标识，同流水续开后才收到的上一轮设备包仍有歧义。
+
+记录落库失败或队列满时，服务不会删除开机监控键，由下发侧 15 秒超时回调失败结果兜底；09C0 停机完成和 09C1 停机没有监控键，会退回内存回调队列做尽力投递，事件 ID 保持不变。正常停机在 10 秒期限内排空待投记录，超时则取消在途请求并释放租约，未完成记录留待重启补投。
+
 ## 常见排查入口
 
 | 表现或日志 | 首先核对 |
@@ -85,6 +108,11 @@ go run ./cmd/redisyun
 | `udp.queue_soft_watermark` / `udp.backpressure_wait` | 积压接近或触及 `REDISYUN_MAX_PENDING_BYTES`，优先排查 Redis 耗时（看是否触发 `redis.circuit_open`）与 `REDISYUN_WORKERS`。 |
 | `callback.*_queue_full` | 按事件和最终目标域名确认队列，核对回调 URL 改写后的归属，再检查下游响应时延。 |
 | `callback.post_failed` 或 `callback.http_status` | 前者查看 URL、连接和请求超时，后者查看下游 HTTP 错误码。 |
+| `callback.outbox_retry` / `callback.outbox_dead_letter` | 交易回调正在补投或已转死信。核对 `record.event_id`、`status` 和 `error`，用 `ZRANGE redisyun:cb:dead 0 -1` 查死信成员并用 `GET redisyun:cb:job:{eventID}` 查内容。 |
+| `callback.outbox_publish_failed` | DB0 写入失败或队列满，开机监控键会保留。先确认 DB0 可用与 `REDISYUN_OUTBOX_MAX_PENDING`，再检查下发侧超时通知是否已触发。 |
+| `callback.outbox_claim_failed` | 轮询认领失败，通常伴随 `redis.circuit_open`。检查 DB0 连接和熔断状态。 |
 | `redisyun.stopped` 中 `replies_sent` 高于客户端回包数 | 该计数表示数据已写给本地 UDP socket。结合客户端超时和网络数据定位差值。 |
 
 读取配置和默认值从 [gateway/config.go](../internal/redisyun/gateway/config.go) 开始。收包与关停见 [udp/server.go](../internal/redisyun/udp/server.go)，按指令读写 Redis 和生成应答见 [handler/handler.go](../internal/redisyun/handler/handler.go)，回调路由和队列见 [callback/dispatcher.go](../internal/redisyun/callback/dispatcher.go)。实测部署与兼容性结论见 [PHP 与 Go 部署对照及实测报告](redisyun-deployment-parity.md)。
+
+交易回调的投递与重试见 [callback/outbox.go](../internal/redisyun/callback/outbox.go)，DB0 待投队列的 Lua 脚本见 [store/outbox.go](../internal/redisyun/store/outbox.go)，与 PHP 的事件 ID 去重约定见 [PHP 兼容性差异](redisyun-php-compat.md#五交易回调可靠投递与-php-去重约定)。

@@ -385,6 +385,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		"replies_sent", snap.RepliesSent,
 		"callback_succeeded", snap.CallbackSucceeded,
 		"callback_failed", snap.CallbackFailed,
+		"callback_durable_saved", snap.CallbackDurableSaved,
+		"callback_durable_retried", snap.CallbackDurableRetried,
+		"callback_durable_dead", snap.CallbackDurableDead,
 	)
 	return errors.Join(shutdownErr, closeErr)
 }

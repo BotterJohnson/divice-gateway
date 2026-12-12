@@ -28,9 +28,10 @@ import (
 
 // capturedCallback 同时保留原始请求体和解析后的参数，用于核对 PHP 表单兼容性。
 type capturedCallback struct {
-	Path   string
-	Body   string
-	Values url.Values
+	Path    string
+	Body    string
+	Values  url.Values
+	EventID string
 }
 
 // newTestEnv 用独立 Redis、HTTP 接收器与临时 UDP 端口启动真实处理链路。
@@ -48,9 +49,10 @@ func newTestEnv(t *testing.T, echoUnknown bool, withRelay bool) (*udp.Server, *m
 		vals, _ := url.ParseQuery(body)
 		mu.Lock()
 		captured = append(captured, capturedCallback{
-			Path:   r.URL.Path,
-			Body:   body,
-			Values: vals,
+			Path:    r.URL.Path,
+			Body:    body,
+			Values:  vals,
+			EventID: r.Header.Get("X-Gateway-Event-Id"),
 		})
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
