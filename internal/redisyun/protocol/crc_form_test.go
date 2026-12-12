@@ -8,6 +8,10 @@ import (
 
 // crc16Bitwise 是逐位参考实现，直接照搬 PHP gfun::getcrc16 的寄存器流程。
 func crc16Bitwise(data []byte) uint16 {
+	const (
+		crc16Init       uint16 = 0xA1EC
+		crc16Polynomial uint16 = 0x1021
+	)
 	crc := crc16Init
 	for _, b := range data {
 		for i := 0; i < 8; i++ {

@@ -160,8 +160,13 @@ func LoadConfig(envFile string) (Config, error) {
 		coalesceHeartbeat = parsed
 	}
 
-	relayHost := strings.TrimSpace(lookupSetting(values, "", "DEVICE_RELAY_HOST"))
-	relayPort, err := parsePort(lookupSetting(values, "7519", "DEVICE_RELAY_PORT"), "DEVICE_RELAY_PORT")
+	// COMPAT: PHP 默认关闭中转。Go 同机部署默认只在环回地址收取下行，显式空值仍关闭中转。
+	relayHost := strings.TrimSpace(lookupSetting(values, "127.0.0.1", "DEVICE_RELAY_HOST"))
+	relayPortValue := strings.TrimSpace(lookupSetting(values, "", "DEVICE_RELAY_PORT"))
+	if relayPortValue == "" {
+		relayPortValue = "7519"
+	}
+	relayPort, err := parsePort(relayPortValue, "DEVICE_RELAY_PORT")
 	if err != nil {
 		return Config{}, err
 	}

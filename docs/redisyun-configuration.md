@@ -55,11 +55,11 @@ go run ./cmd/redisyun
 | `REDISYUN_LOG_DIR` | `internal/redisyun/log` | 按天滚动的日志文件目录，留空则仅输出到标准错误。 |
 | `REDISYUN_LOG_RETENTION_DAYS` | `15` | 日志文件最多保留天数，`0` 表示不自动清理。 |
 | `REDISYUN_ECHO_UNKNOWN` | 根据日志级别和环境推导 | 显式 `true` 时，非设备包收到 `Received:` 回显。显式 `false` 关闭。省略或留空时，`DEBUG` 或 `SZLD_ENV=development` 会开启。 |
-| `DEVICE_RELAY_HOST` | 空 | 非空启用中转。值为 `127.0.0.1` 或 `localhost` 时默认只绑定环回地址，其他非空值默认绑定 `0.0.0.0`。 |
+| `DEVICE_RELAY_HOST` | `127.0.0.1` | 默认开启同机中转，显式留空关闭。值为 `127.0.0.1` 或 `localhost` 时默认只绑定环回地址，其他非空值默认绑定 `0.0.0.0`。 |
 | `DEVICE_RELAY_BIND` | 根据 `DEVICE_RELAY_HOST` 推导 | 显式指定中转监听的本地 IPv4 地址。单独填写此项不会开启中转。 |
-| `DEVICE_RELAY_PORT` | `7519` | 中转监听端口，范围 `1–65535`。 |
+| `DEVICE_RELAY_PORT` | `7519` | 留空也使用默认端口，范围 `1–65535`。 |
 | `DEVICE_RELAY_ALLOW_IPS` | 空 | 逗号分隔的来源 IP 字面值，支持多项。未配置时按代码允许环回、私网和链路本地等地址。配置了名单但所有项无效时，中转拒绝请求，并在启动时记录 `relay.invalid_allow_ip`。 |
-| `DEVICE_RELAY_SECRET` | 空 | 非空时校验发送端 JSON 的 `secret`。 |
+| `DEVICE_RELAY_SECRET` | 空 | 非空时校验发送端 JSON 的 `secret`。两端按原始字节匹配，进程环境变量中的首尾空格也参与校验。 |
 
 ### HTTP 回调
 
