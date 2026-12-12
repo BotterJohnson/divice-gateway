@@ -168,7 +168,8 @@ func (s *Store) SetString(ctx context.Context, key, val string) error {
 
 // SetStartWatch 同时保存设备回调地址与流水监控记录，并返回监控记录的原始快照。
 func (s *Store) SetStartWatch(ctx context.Context, macno, responseKey, notifyURL, token string, data map[string]any) (string, error) {
-	callback, err := json.Marshal(map[string]string{"url": notifyURL})
+	// COMPAT: 同一订单可多次续开。只在网关内部保存本次下发标识，设备协议保持不变。
+	callback, err := json.Marshal(map[string]string{"url": notifyURL, "_attempt": token})
 	if err != nil {
 		return "", err
 	}

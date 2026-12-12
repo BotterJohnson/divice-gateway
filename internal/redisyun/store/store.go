@@ -34,14 +34,16 @@ type Store struct {
 
 // CallbackTarget 表示存储在 Redis 中的动态回调配置（<macno>:start / <macno>:stop）。
 type CallbackTarget struct {
-	URL  string // 异步交易回调地址。
-	Sign string // 送给下游的签名字段，已转换为表单标量。
+	Attempt string // 同一流水续开时区分两次下发，原 PHP 缓存为空。
+	URL     string // 异步交易回调地址。
+	Sign    string // 送给下游的签名字段，已转换为表单标量。
 }
 
 // rawCallbackTarget 保留 Redis 中的原始签名类型，便于按 PHP 表单规则转换。
 type rawCallbackTarget struct {
-	URL  string          `json:"url"`
-	Sign json.RawMessage `json:"sign"`
+	Attempt string          `json:"_attempt"`
+	URL     string          `json:"url"`
+	Sign    json.RawMessage `json:"sign"`
 }
 
 // NewStore 创建 redisyun 的 Redis 存储封装。
@@ -332,8 +334,9 @@ func (s *Store) GetCallbackTarget(ctx context.Context, macno, suffix string) (Ca
 		return CallbackTarget{}, false, nil
 	}
 	target := CallbackTarget{
-		URL:  rawTarget.URL,
-		Sign: decodeFlexString(rawTarget.Sign),
+		Attempt: rawTarget.Attempt,
+		URL:     rawTarget.URL,
+		Sign:    decodeFlexString(rawTarget.Sign),
 	}
 	slog.Default().DebugContext(ctx, "redis.get_callback", "key", key, "found", true, "url", target.URL, "cost", time.Since(start))
 	return target, true, nil

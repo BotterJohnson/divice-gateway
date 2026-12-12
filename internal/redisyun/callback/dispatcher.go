@@ -11,7 +11,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -24,8 +23,6 @@ import (
 
 const (
 	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/61.0.3163.91 Safari/537.36"
-	hostCBD          = "cbd.cbdjj.com"
-	hostGZH          = "gzh.cbdjj.com"
 )
 
 // Config 描述异步 HTTP 回调分发器的运行参数。
@@ -42,6 +39,17 @@ type Config struct {
 	HeartbeatQueueSize     int           // CBD、GZH 各自的队列容量，其他目标共享 max(128, 此值/4)。
 	HeartbeatWorkers       int           // CBD、GZH 各自的 worker 数，其他目标共享 max(2, 此值/4)。
 	LocalLoopbackHosts     []string      // 端口 80 的连接改拨 127.0.0.1:80，原请求 Host 保留。
+
+	OutboxWorkers      int           // 交易回调待投队列的投递协程数。
+	OutboxPollInterval time.Duration // 认领到期待投记录的轮询间隔。
+	OutboxLeaseTTL     time.Duration // 单条待投记录的处理租约，进程退出后自动过期。
+	OutboxRetention    time.Duration // 待投记录在 Redis 中的保留时长。
+	OutboxDedupeTTL    time.Duration // 成功投递后事件去重标记的保留时长。
+	OutboxRetryBase    time.Duration // 首次失败后的重试间隔，之后按指数增长。
+	OutboxRetryMax     time.Duration // 重试间隔上限。
+	OutboxMaxAttempts  int           // 单条记录的最大投递次数，0 表示不限次数。
+	OutboxMaxPending   int           // 待投队列数量上限，满时保留开机监控或走兜底路径。
+	OutboxWakeQueue    int           // 本地唤醒通道容量，满时由轮询兜底，不丢记录。
 }
 
 // Lane 表示回调任务的优先级通道。
@@ -59,6 +67,7 @@ type Job struct {
 	TraceID    string                // 透传自源 UDP 请求的全链路 trace_id，用于串联收包、业务与回调日志。
 	TraceStart time.Time             // 源 UDP 收包时刻，用于在回调完成时输出整条链路的端到端总耗时。
 	Tracker    *logutil.TraceTracker // 可选全链路计时器，最后一个环节结束时输出 trace.done 汇总。
+	EventID    string                // 稳定事件 ID，非空时以 X-Gateway-Event-Id 头发送给下游去重。
 	Event      string                // 稳定的事件名，用于关联回调日志。
 	URL        string                // 业务目标 URL，入队时应用可选的 URL 改写。
 	Body       string                // 已编码的表单请求体。
@@ -94,50 +103,8 @@ type Dispatcher struct {
 
 // NewDispatcher 创建并启动异步回调工作池。
 func NewDispatcher(cfg Config, logs *logutil.Limiter, m *metrics.Metrics) *Dispatcher {
-	loopback := make(map[string]struct{}, len(cfg.LocalLoopbackHosts))
-	for _, h := range cfg.LocalLoopbackHosts {
-		loopback[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
-	}
-
-	dialer := &net.Dialer{
-		Timeout:   cfg.CallbackDialTimeout,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		// COMPAT: 对应 PHP request.php:35-39 (CURLOPT_RESOLVE)；Go 额外对本机回环目标绕过 HTTP_PROXY/HTTPS_PROXY，
-		// 确保直连 127.0.0.1:80 且保留原 Host 头。
-		Proxy: func(req *http.Request) (*url.URL, error) {
-			if req != nil && req.URL != nil {
-				port := req.URL.Port()
-				// 省略端口也参与代理判断，实际改拨到环回仍取决于 DialContext 收到的端口是否为 80。
-				if port == "" || port == "80" {
-					if _, ok := loopback[strings.ToLower(req.URL.Hostname())]; ok {
-						return nil, nil
-					}
-				}
-			}
-			return http.ProxyFromEnvironment(req)
-		},
-		MaxIdleConns:        256,              // 全局最大空闲长连接数，覆盖高优与多 Host 心跳并发
-		MaxIdleConnsPerHost: 64,               // 单 Host 最大空闲连接数（高于默认 2，减少高频回调频繁建连）
-		IdleConnTimeout:     90 * time.Second, // 空闲连接最长保活时间
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err == nil && port == "80" {
-				if _, ok := loopback[strings.ToLower(host)]; ok {
-					return dialer.DialContext(ctx, network, "127.0.0.1:80")
-				}
-			}
-			return dialer.DialContext(ctx, network, addr)
-		},
-	}
-
-	// COMPAT: 对应 PHP request.php:47（仅设 CURLOPT_CONNECTTIMEOUT=5，无总超时）；
-	// Go 增设总请求超时 CallbackRequestTimeout（默认 8s），防止慢下游拖满 worker。
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   cfg.CallbackRequestTimeout,
-	}
+	loopback := loopbackHostSet(cfg.LocalLoopbackHosts)
+	client := newCallbackHTTPClient(cfg)
 
 	// 回调可在 UDP 停收后继续发送，直到排空结束或排空期限耗尽。
 	reqCtx, reqCancel := context.WithCancel(context.Background())
@@ -337,6 +304,10 @@ func (d *Dispatcher) execute(job Job) {
 		// 透传全链路 trace_id，便于下游 PHP 或联动调用 message 网关时串联同一条请求日志。
 		req.Header.Set("X-Trace-Id", job.TraceID)
 	}
+	if job.EventID != "" {
+		// 稳定事件 ID 供下游按订单和事件去重，避免重试、补投和迟到回调重复结算。
+		req.Header.Set(headerEventID, job.EventID)
+	}
 	req.Header.Set("User-Agent", defaultUserAgent)
 
 	start := time.Now()
@@ -372,29 +343,7 @@ func (d *Dispatcher) execute(job Job) {
 // rewriteURL 将选中的 CBD 或 GZH 回调指向配置的基地址，其他动态目标保留原地址。
 // 第二个返回值表示是否继续投递，未选中的固定目标在改写模式下直接跳过。
 func (d *Dispatcher) rewriteURL(raw string) (string, bool) {
-	if raw == "" {
-		return "", false
-	}
-	if d.cfg.CallbackURL == "" {
-		return raw, true
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw, true
-	}
-	host := strings.ToLower(parsed.Hostname())
-	if host == hostCBD || host == hostGZH {
-		wantHost := strings.ToLower(d.cfg.CallbackHost)
-		if wantHost == "" {
-			wantHost = hostCBD
-		}
-		if host != wantHost {
-			return "", false
-		}
-		// 对齐 PHP redisreal.php:1078-1086 rtrim($callbackUrl, '/') . parse_url($url, PHP_URL_PATH)：保留原始转义路径，不附带原 query。
-		return strings.TrimRight(d.cfg.CallbackURL, "/") + parsed.EscapedPath(), true
-	}
-	return raw, true
+	return rewriteCallbackURL(d.cfg.CallbackURL, d.cfg.CallbackHost, raw)
 }
 
 // reserveDynamicHost 为动态目标预留一个待处理名额，覆盖任务排队和执行两个阶段。

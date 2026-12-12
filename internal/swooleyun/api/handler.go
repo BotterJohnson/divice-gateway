@@ -352,9 +352,10 @@ func (h *Handler) Stop(c *gin.Context) {
 	defer unlock()
 
 	_ = h.store.SetJSON(ctx, macno+":stop", map[string]any{
-		"url":   notifyURL,
-		"macno": macno,
-		"sign":  sign,
+		"_attempt": rand.Text(),
+		"url":      notifyURL,
+		"macno":    macno,
+		"sign":     sign,
 	})
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
@@ -639,33 +640,58 @@ func (h *Handler) Upgrade(c *gin.Context) {
 	filePath := strings.TrimSpace(p.String("path", ""))
 	callbackURL := strings.TrimSpace(p.String("url", ""))
 	version := strings.TrimSpace(p.String("version", ""))
+	taskID := strings.TrimSpace(p.String("task_id", ""))
 
 	if macno == "" || filePath == "" {
 		writeJSON(c, 0, "", "参数错误")
 		return
 	}
 
-	if !h.httpCli.CheckFileExists(ctx, filePath) {
+	// 先保留同设备唯一升级席位再执行 HEAD，避免重复请求因无效文件误发失败回调。
+	res, err := h.otaMgr.Reserve(macno)
+	if err != nil {
+		h.logger.WarnContext(ctx, "upgrade.reserve_rejected", "macno", macno, "task_id", taskID, "error", err)
+		if !errors.Is(err, ota.ErrDeviceBusy) {
+			h.notifyOTAFailureAsync(ctx, macno, callbackURL, taskID)
+		}
+		writeJSON(c, 0, "", err.Error())
+		return
+	}
+	defer res.Release()
+
+	headCtx, cancelHead := res.Context(ctx)
+	fileExists := h.httpCli.CheckFileExists(headCtx, filePath)
+	cancelHead()
+	if !fileExists {
+		closed := res.Closed()
+		res.Release()
+		if closed {
+			h.logger.WarnContext(ctx, "upgrade.submit_rejected", "macno", macno, "task_id", taskID, "error", ota.ErrManagerClosed)
+			h.notifyOTAFailureAsync(ctx, macno, callbackURL, taskID)
+			writeJSON(c, 0, "", ota.ErrManagerClosed.Error())
+			return
+		}
 		// COMPAT: 上游 Device.php:231 忽略本接口返回值并直接置数据库 is_update=1，
 		// 若文件不存在且传入了回调 url，主动发失败回调解锁 is_update，防止设备卡死在升级中。
-		h.notifyOTAFailureAsync(ctx, macno, callbackURL)
+		h.notifyOTAFailureAsync(ctx, macno, callbackURL, taskID)
 		writeJSON(c, 0, "", "文件不存在")
 		return
 	}
 
-	err := h.otaMgr.Submit(ota.Task{
+	err = res.Start(ota.Task{
 		MacNo:       macno,
 		FileURL:     filePath,
 		CallbackURL: callbackURL,
 		Version:     version,
+		TaskID:      taskID,
 		TraceID:     logutil.TraceIDFromContext(ctx),
 	})
 	if err != nil {
-		h.logger.WarnContext(ctx, "upgrade.submit_rejected", "macno", macno, "error", err)
+		h.logger.WarnContext(ctx, "upgrade.submit_rejected", "macno", macno, "task_id", taskID, "error", err)
 		// COMPAT: 同机已在升级中（ErrDeviceBusy）时不发失败回调，交由正在运行的任务完成后回调解锁；
 		// 若因协程池满/停机被拒，必须异步发失败回调，避免上游 is_update=1 永久卡死。
 		if !errors.Is(err, ota.ErrDeviceBusy) {
-			h.notifyOTAFailureAsync(ctx, macno, callbackURL)
+			h.notifyOTAFailureAsync(ctx, macno, callbackURL, taskID)
 		}
 		writeJSON(c, 0, "", err.Error())
 		return
@@ -676,12 +702,22 @@ func (h *Handler) Upgrade(c *gin.Context) {
 }
 
 // notifyOTAFailureAsync 在 OTA 接单被拒或文件不存在时异步回调上游解锁 is_update 状态。
-func (h *Handler) notifyOTAFailureAsync(ctx context.Context, macno, callbackURL string) {
+func (h *Handler) notifyOTAFailureAsync(ctx context.Context, macno, callbackURL, taskID string) {
 	if callbackURL == "" {
 		return
 	}
 	traceID := logutil.TraceIDFromContext(ctx)
+	// 未关停时纳入关停等待，避免服务退出截断拒单或 404 失败回调。
+	h.closeMu.Lock()
+	tracked := !h.closed
+	if tracked {
+		h.wg.Add(1)
+	}
+	h.closeMu.Unlock()
 	go func() {
+		if tracked {
+			defer h.wg.Done()
+		}
 		cbCtx, cancel := context.WithTimeout(logutil.WithTraceID(context.Background(), traceID), 8*time.Second)
 		defer cancel()
 		form := url.Values{}
@@ -689,12 +725,15 @@ func (h *Handler) notifyOTAFailureAsync(ctx context.Context, macno, callbackURL 
 		form.Set("code", "0")
 		form.Set("msg", "升级失败")
 		form.Set("time", strconv.FormatInt(time.Now().Unix(), 10))
+		if taskID != "" {
+			form.Set("task_id", taskID)
+		}
 		status, err := h.httpCli.PostForm(cbCtx, callbackURL, form.Encode())
 		if err != nil {
-			h.logger.WarnContext(cbCtx, "upgrade.reject_callback_failed", "macno", macno, "url", callbackURL, "error", err)
+			h.logger.WarnContext(cbCtx, "upgrade.reject_callback_failed", "macno", macno, "task_id", taskID, "url", callbackURL, "error", err)
 			return
 		}
-		h.logger.InfoContext(cbCtx, "upgrade.reject_callback_sent", "macno", macno, "http_status", status)
+		h.logger.InfoContext(cbCtx, "upgrade.reject_callback_sent", "macno", macno, "task_id", taskID, "http_status", status)
 	}()
 }
 

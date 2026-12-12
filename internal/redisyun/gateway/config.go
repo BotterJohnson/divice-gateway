@@ -57,6 +57,18 @@ type Config struct {
 	HeartbeatWorkers       int           // CBD 和 GZH 各自的心跳 worker 数。
 	LocalLoopbackHosts     []string      // 访问端口 80 时直连本机的目标域名或 IP。
 
+	// 交易回调可靠投递配置：待投记录保存在 DB0，失败按退避重试，重启后继续补投。
+	OutboxWorkers      int           // 投递协程数，限制同一下游的并发请求。
+	OutboxPollInterval time.Duration // 认领到期记录的轮询间隔。
+	OutboxLeaseTTL     time.Duration // 单条记录的处理租约，进程退出后自动过期。
+	OutboxRetention    time.Duration // 待投与死信记录的保留时长。
+	OutboxDedupeTTL    time.Duration // 成功投递后事件去重标记的保留时长。
+	OutboxRetryBase    time.Duration // 首次失败后的重试间隔。
+	OutboxRetryMax     time.Duration // 重试间隔上限。
+	OutboxMaxAttempts  int           // 单条记录最大投递次数，0 表示不限。
+	OutboxMaxPending   int           // 待投队列数量上限。
+	OutboxWakeQueue    int           // 本地唤醒通道容量。
+
 	// 日志与调试行为。
 	LogLevel          slog.Level    // 输出到标准错误与日志文件的最低日志级别。
 	LogDir            string        // 按日期滚动的日志文件目录，默认 internal/redisyun/log；留空则仅输出到标准错误。
@@ -217,6 +229,48 @@ func LoadConfig(envFile string) (Config, error) {
 		return Config{}, err
 	}
 
+	// 交易回调用 Redis 待投队列补投，轮询与重试参数均可用环境变量调整，单位写在键名中。
+	outboxWorkers, err := parsePositiveInt(lookupSetting(values, strconv.Itoa(max(2, criticalWorkers/4)), "REDISYUN_OUTBOX_WORKERS"), "REDISYUN_OUTBOX_WORKERS")
+	if err != nil {
+		return Config{}, err
+	}
+	outboxPoll, err := parsePositiveDuration(lookupSetting(values, "500", "REDISYUN_OUTBOX_POLL_MS"), "REDISYUN_OUTBOX_POLL_MS", time.Millisecond)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxLease, err := parsePositiveDuration(lookupSetting(values, "30", "REDISYUN_OUTBOX_LEASE_SECONDS"), "REDISYUN_OUTBOX_LEASE_SECONDS", time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxRetryBase, err := parsePositiveDuration(lookupSetting(values, "1000", "REDISYUN_OUTBOX_RETRY_BASE_MS"), "REDISYUN_OUTBOX_RETRY_BASE_MS", time.Millisecond)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxRetryMax, err := parsePositiveDuration(lookupSetting(values, "300", "REDISYUN_OUTBOX_RETRY_MAX_SECONDS"), "REDISYUN_OUTBOX_RETRY_MAX_SECONDS", time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxMaxAttempts, err := parseNonNegInt(lookupSetting(values, "20", "REDISYUN_OUTBOX_MAX_ATTEMPTS"), "REDISYUN_OUTBOX_MAX_ATTEMPTS")
+	if err != nil {
+		return Config{}, err
+	}
+	outboxMaxPending, err := parsePositiveInt(lookupSetting(values, "100000", "REDISYUN_OUTBOX_MAX_PENDING"), "REDISYUN_OUTBOX_MAX_PENDING")
+	if err != nil {
+		return Config{}, err
+	}
+	outboxRetention, err := parsePositiveDuration(lookupSetting(values, "168", "REDISYUN_OUTBOX_RETENTION_HOURS"), "REDISYUN_OUTBOX_RETENTION_HOURS", time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxDedupe, err := parsePositiveDuration(lookupSetting(values, "24", "REDISYUN_OUTBOX_DEDUPE_HOURS"), "REDISYUN_OUTBOX_DEDUPE_HOURS", time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxWakeQueue, err := parsePositiveInt(lookupSetting(values, "256", "REDISYUN_OUTBOX_WAKE_QUEUE"), "REDISYUN_OUTBOX_WAKE_QUEUE")
+	if err != nil {
+		return Config{}, err
+	}
+
 	logDir := strings.TrimSpace(lookupSetting(values, "internal/redisyun/log", "REDISYUN_LOG_DIR"))
 	logRetentionDays, err := parseNonNegInt(lookupSetting(values, "15", "REDISYUN_LOG_RETENTION_DAYS"), "REDISYUN_LOG_RETENTION_DAYS")
 	if err != nil {
@@ -252,6 +306,16 @@ func LoadConfig(envFile string) (Config, error) {
 		HeartbeatQueueSize:     heartbeatQueue,
 		HeartbeatWorkers:       heartbeatWorkers,
 		LocalLoopbackHosts:     append([]string(nil), DefaultLocalLoopbackHosts...),
+		OutboxWorkers:          outboxWorkers,
+		OutboxPollInterval:     outboxPoll,
+		OutboxLeaseTTL:         outboxLease,
+		OutboxRetention:        outboxRetention,
+		OutboxDedupeTTL:        outboxDedupe,
+		OutboxRetryBase:        outboxRetryBase,
+		OutboxRetryMax:         outboxRetryMax,
+		OutboxMaxAttempts:      outboxMaxAttempts,
+		OutboxMaxPending:       outboxMaxPending,
+		OutboxWakeQueue:        outboxWakeQueue,
 		LogLevel:               logLevel,
 		LogDir:                 logDir,
 		LogRetentionDays:       logRetentionDays,
@@ -318,6 +382,15 @@ func parseNonNegInt(raw, name string) (int, error) {
 		return 0, fmt.Errorf("%s 必须是非负整数", name)
 	}
 	return v, nil
+}
+
+// parsePositiveDuration 解析正整数配置并换算成时长，键名中的单位由调用方指定。
+func parsePositiveDuration(raw, name string, unit time.Duration) (time.Duration, error) {
+	v, err := parsePositiveInt(raw, name)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(v) * unit, nil
 }
 
 // splitCSV 解析逗号分隔的设置并丢弃空项，调用方负责校验每项的含义。

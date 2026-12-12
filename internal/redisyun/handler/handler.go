@@ -4,8 +4,12 @@ package handler
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"gateway-szld/internal/logutil"
@@ -42,6 +46,7 @@ type Handler struct {
 	cfg       Config               // 控制非设备报文的处理方式。
 	store     *store.Store         // 管理设备在线信息、状态和回调地址等双库数据。
 	callbacks *callback.Dispatcher // 负责异步通知，由独立的 HTTP worker 发送。
+	outbox    *callback.Outbox     // 负责交易回调的持久化补投，失败时提供内存队列兜底。
 	logger    *slog.Logger         // 记录登录、交易和设备上报等业务事件。
 	logs      *logutil.Limiter     // 对短包、协议校验和依赖错误等高频日志限流。
 	metrics   *metrics.Metrics     // 与 UDP 和回调共享的处理计数器。
@@ -49,11 +54,12 @@ type Handler struct {
 }
 
 // NewHandler 创建业务处理器。
-func NewHandler(cfg Config, st *store.Store, cb *callback.Dispatcher, logger *slog.Logger, logs *logutil.Limiter, m *metrics.Metrics) *Handler {
+func NewHandler(cfg Config, st *store.Store, cb *callback.Dispatcher, outbox *callback.Outbox, logger *slog.Logger, logs *logutil.Limiter, m *metrics.Metrics) *Handler {
 	return &Handler{
 		cfg:       cfg,
 		store:     st,
 		callbacks: cb,
+		outbox:    outbox,
 		logger:    logger,
 		logs:      logs,
 		metrics:   m,
@@ -288,7 +294,8 @@ func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol
 }
 
 // handleOnlineReply 处理 09C0 开始和结束交易应答，回调目标来自主库的 :start 或 :stop 键。
-// 两种应答均走动态高优通道，由异步回调通知平台，设备侧保持静默。
+// 交易回调先写入 DB0 待投队列；开始应答的待投记录落库成功后才删除开机监控键。
+// 两种应答设备侧都保持静默。
 func (h *Handler) handleOnlineReply(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
 	macno := hdr.MacNo.String()
 	subType, payload, sysnum, short := protocol.ParseOnlineReply(data, hdr)
@@ -301,18 +308,16 @@ func (h *Handler) handleOnlineReply(ctx context.Context, data []byte, hdr protoc
 
 	switch subType {
 	case 1: // 交易开始应答
-		// 为下发侧解除本次流水的超时监控，再查回调配置。即使回调无目标，这一步也会执行。
-		if err := h.store.DelResponse(ctx, macno, sysnum); err != nil {
-			h.metrics.RedisErrors.Add(1)
-			h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.del_response_failed", "macno", macno, "sysnum", sysnum, "error", err)
-		}
 		target, found, err := h.store.GetCallbackTarget(ctx, macno, "start")
 		if err != nil {
 			h.metrics.RedisErrors.Add(1)
 			h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.get_start_target_failed", "macno", macno, "error", err)
+			// 无法确定回调目标时不删除监控键，交由下发侧超时机制兜底。
 			return
 		}
 		if !found {
+			// 没有回调目标时仍要解除本次流水的开机监控（保持原行为）。
+			h.delResponse(ctx, macno, sysnum)
 			return
 		}
 		payload["sign"] = target.Sign
@@ -323,7 +328,21 @@ func (h *Handler) handleOnlineReply(ctx context.Context, data []byte, hdr protoc
 			"data": payload,
 		}
 		h.logger.InfoContext(ctx, "device.online_start", "macno", macno, "sysnum", sysnum, "url", target.URL)
-		h.callbacks.Enqueue(h.newCallbackJob(ctx, "start", target.URL, protocol.EncodePHPForm(envelope), callback.LaneCritical, true))
+		eventID := callback.BuildEventID("start", macno, strconv.FormatUint(sysnum, 10),
+			fmt.Sprint(payload["macnum"]), fmt.Sprint(payload["status"]), callbackHost(target.URL), target.Attempt)
+		ev := callback.TransactionEvent{
+			EventID:    eventID,
+			Event:      "start",
+			URL:        target.URL,
+			Body:       protocol.EncodePHPForm(envelope),
+			TraceID:    logutil.TraceIDFromContext(ctx),
+			MonitorKey: responseKey(macno, sysnum),
+		}
+		if err := h.outbox.Publish(ctx, ev); err != nil {
+			// 监控键随脚本原子保留，下发侧 15s 超时会回调失败结果，不再重复投递成功回调。
+			h.logs.LimitedContext(ctx, slog.LevelError, "callback.outbox_publish_failed",
+				"macno", macno, "event", "start", "event_id", eventID, "error", err)
+		}
 	case 2: // 交易完成应答
 		target, found, err := h.store.GetCallbackTarget(ctx, macno, "stop")
 		if err != nil {
@@ -342,12 +361,14 @@ func (h *Handler) handleOnlineReply(ctx context.Context, data []byte, hdr protoc
 			"data": payload,
 		}
 		h.logger.InfoContext(ctx, "device.online_stop", "macno", macno, "sysnum", sysnum, "url", target.URL)
-		h.callbacks.Enqueue(h.newCallbackJob(ctx, "stop", target.URL, protocol.EncodePHPForm(envelope), callback.LaneCritical, true))
+		eventID := callback.BuildEventID("stop", macno, strconv.FormatUint(sysnum, 10),
+			fmt.Sprint(payload["macnum"]), fmt.Sprint(payload["status"]), callbackHost(target.URL), target.Attempt)
+		h.publishTransaction(ctx, "stop", target.URL, eventID, protocol.EncodePHPForm(envelope), true)
 	}
 }
 
-// handleOnlineReplyNew 处理 09C1 停止通知，投递固定目标的回调并向设备确认流水号。
-// 仅处理子类型 1，设备 ACK 在回调投递后生成，无需等待 HTTP 结果。
+// handleOnlineReplyNew 处理 09C1 停止通知，持久化两个固定目标的回调并向设备确认流水号。
+// 仅处理子类型 1，设备 ACK 在回调落库后生成，无需等待 HTTP 结果。
 func (h *Handler) handleOnlineReplyNew(ctx context.Context, data []byte, hdr protocol.FrameHeader) [][]byte {
 	macno := hdr.MacNo.String()
 	subType, payload, sysnum, short := protocol.ParseOnlineReplyNew(data, hdr)
@@ -365,10 +386,45 @@ func (h *Handler) handleOnlineReplyNew(ctx context.Context, data []byte, hdr pro
 	}
 	body := protocol.EncodePHPForm(envelope)
 	h.logger.InfoContext(ctx, "device.online_new_stop", "macno", macno, "sysnum", sysnum, "stop_type", payload["stop_type"])
-	h.callbacks.Enqueue(h.newCallbackJob(ctx, "09C1_stop", urlCBDStop, body, callback.LaneCritical, false))
-	h.callbacks.Enqueue(h.newCallbackJob(ctx, "09C1_stop", urlGZHStop, body, callback.LaneCritical, false))
+	// 两个平台使用不同的原始域名生成事件 ID，避免任一平台按事件去重时误伤另一平台。
+	// 设备自主停机没有独立下发标识，按最近一次开机区分同订单的多次使用。
+	start, _, _ := h.store.GetCallbackTarget(ctx, macno, "start")
+	for _, targetURL := range []string{urlCBDStop, urlGZHStop} {
+		eventID := callback.BuildEventID("09C1_stop", macno, strconv.FormatUint(uint64(sysnum), 10), fmt.Sprint(payload["stop_type"]), callbackHost(targetURL), start.Attempt)
+		h.publishTransaction(ctx, "09C1_stop", targetURL, eventID, body, false)
+	}
 
 	return [][]byte{protocol.BuildOnlineReplyNewAck(hdr.PreCmd, sysnum)}
+}
+
+// publishTransaction 先持久化交易回调；队列不可用时退回内存队列做尽力投递，事件 ID 保持不变。
+func (h *Handler) publishTransaction(ctx context.Context, event, targetURL, eventID, body string, isDynamic bool) {
+	ev := callback.TransactionEvent{
+		EventID: eventID,
+		Event:   event,
+		URL:     targetURL,
+		Body:    body,
+		TraceID: logutil.TraceIDFromContext(ctx),
+	}
+	err := h.outbox.Publish(ctx, ev)
+	if err == nil {
+		return
+	}
+	// 落库失败说明 DB0 暂不可用，保留原有内存回调路径尽量避免结果丢失。
+	h.logs.LimitedContext(ctx, slog.LevelError, "callback.outbox_publish_failed", "event", event, "event_id", eventID, "error", err)
+	job := h.newCallbackJob(ctx, event, targetURL, body, callback.LaneCritical, isDynamic)
+	job.EventID = eventID
+	if !h.callbacks.Enqueue(job) {
+		h.logs.LimitedContext(ctx, slog.LevelError, "callback.fallback_enqueue_failed", "event", event, "event_id", eventID)
+	}
+}
+
+// delResponse 删除交易开始超时监控键，失败只记录日志。
+func (h *Handler) delResponse(ctx context.Context, macno string, sysnum uint64) {
+	if err := h.store.DelResponse(ctx, macno, sysnum); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.del_response_failed", "macno", macno, "sysnum", sysnum, "error", err)
+	}
 }
 
 // handleCheckUpdate 保存升级查询的设备状态，供回调下游决定后续升级流程。
@@ -535,6 +591,21 @@ func (h *Handler) newCallbackJob(ctx context.Context, event, url, body string, l
 		Lane:       lane,
 		IsDynamic:  isDynamic,
 	}
+}
+
+// responseKey 返回交易开始流水对应的开机监控键，由下发侧写入、设备应答后删除。
+func responseKey(macno string, sysnum uint64) string {
+	return fmt.Sprintf("%s:response_%d", macno, sysnum)
+}
+
+// callbackHost 返回回调地址的原始主机（含端口），用于给两个平台的同一次交易分配不同事件 ID。
+// 这里用改写前的地址，避免测试或灰度环境把 CBD 与 GZH 改写到同一基地址后事件 ID 冲突。
+func callbackHost(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "unknown"
+	}
+	return strings.ToLower(parsed.Host)
 }
 
 func remoteString(addr *net.UDPAddr) string {

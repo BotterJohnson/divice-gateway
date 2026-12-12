@@ -1,0 +1,20 @@
+[Unit]
+Description=SZLD Go gateway %i
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nobody
+WorkingDirectory=/opt/szld-go/active
+EnvironmentFile=/opt/szld-go/active/runtime.env
+ExecStart=/opt/szld-go/active/%i
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=45
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
