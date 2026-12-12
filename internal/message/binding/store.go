@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -46,12 +47,20 @@ end
 `
 
 const bindTerminalScript = bindingOwnership + `
+-- 只在同一终端更换连接时上报，定时续期不产生替换告警。
+local previous = redis.pcall('GET', KEYS[2])
 local old = redis.call('GET', KEYS[1])
 redis.call('MSET', KEYS[2], ARGV[2], KEYS[1], KEYS[2])
 if old and old ~= KEYS[1] and old ~= KEYS[2] and is_owned(old, ARGV[1]) then
     redis.call('DEL', old)
 end
-return 1
+if type(previous) == 'string' then
+    local ok, binding = pcall(cjson.decode, previous)
+    if ok and type(binding) == 'table' and type(binding.fd) == 'number' and binding.fd ~= tonumber(ARGV[1]) then
+        return binding.fd
+    end
+end
+return 0
 `
 
 const releaseTerminalScript = bindingOwnership + `
@@ -76,7 +85,10 @@ func (s *Store) bindTerminal(ctx context.Context, fd uint64, udid string) error 
 	if err != nil {
 		return err
 	}
-	_, err = s.redis.Eval(ctx, bindTerminalScript, []string{reverseKey(fd), udid}, fd, binding)
+	result, err := s.redis.Eval(ctx, bindTerminalScript, []string{reverseKey(fd), udid}, fd, binding)
+	if prev, ok := result.(int64); err == nil && ok && prev > 0 {
+		s.logs.LimitedContext(ctx, slog.LevelWarn, "ws.binding_replaced", "udid", udid, "old_fd", prev, "fd", fd)
+	}
 	return err
 }
 

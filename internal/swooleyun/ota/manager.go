@@ -429,7 +429,7 @@ func (m *Manager) sendAndWaitChunk(ctx context.Context, macno string, flag uint8
 	sendTime := time.Now().Unix()
 	_ = m.store.Delete(ctx, macno+":update")
 	if err := m.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		m.logger.WarnContext(ctx, "ota.send_failed", "macno", macno, "offset", offset, "error", err)
+		m.logger.ErrorContext(ctx, "ota.send_failed", "macno", macno, "offset", offset, "error", err)
 		return -1
 	}
 
@@ -441,8 +441,10 @@ func (m *Manager) sendAndWaitChunk(ctx context.Context, macno string, flag uint8
 	for {
 		select {
 		case <-ctx.Done():
+			m.logger.InfoContext(ctx, "ota.chunk_canceled", "macno", macno, "offset", offset)
 			return -1
 		case <-deadline.C:
+			m.logger.WarnContext(ctx, "ota.chunk_timeout", "macno", macno, "offset", offset, "timeout", m.cfg.ChunkTimeout)
 			return -1
 		case <-ticker.C:
 			rawStr, ok, err := m.store.GetRaw(ctx, macno+":update")

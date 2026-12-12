@@ -53,6 +53,11 @@ func TestProductionLogReplay(t *testing.T) {
 	oldFD := checkBinding(t, db, device.udid)
 	reconnected := bindDevice(t, wsAddr, device.udid)
 	newFD := checkBinding(t, db, device.udid)
+	select {
+	case <-signals.replaced:
+	case <-time.After(testTimeout):
+		t.Fatal("新连接抢占已有绑定时缺少新旧 fd 告警")
+	}
 	if oldFD == newFD {
 		t.Fatal("新旧连接使用了相同的 fd")
 	}
@@ -116,7 +121,7 @@ func startGateway(t testing.TB, redis *miniredis.Miniredis, level slog.Level) (s
 	t.Cleanup(func() { _ = client.Close() })
 
 	wsAddr, udpAddr := localAddresses(t)
-	signals := &gatewaySignals{started: make(chan struct{}, 1), missed: make(chan struct{}, 1)}
+	signals := &gatewaySignals{started: make(chan struct{}, 1), missed: make(chan struct{}, 1), replaced: make(chan struct{}, 1)}
 	logger := slog.New(slog.NewTextHandler(signals, &slog.HandlerOptions{Level: level}))
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -274,8 +279,9 @@ func waitForKeyRemoval(t *testing.T, db *miniredis.RedisDB, key string) {
 }
 
 type gatewaySignals struct {
-	started chan struct{}
-	missed  chan struct{}
+	started  chan struct{}
+	missed   chan struct{}
+	replaced chan struct{}
 }
 
 // Write 将网关就绪和路由未命中日志转换成测试同步信号。
@@ -284,7 +290,9 @@ func (s *gatewaySignals) Write(p []byte) (int, error) {
 	switch {
 	case bytes.Contains(p, []byte("msg=server.started ")):
 		signal = s.started
-	case bytes.Contains(p, []byte("msg=udp.route_miss ")):
+	case bytes.Contains(p, []byte("level=WARN msg=ws.binding_replaced ")) && bytes.Contains(p, []byte("old_fd=")):
+		signal = s.replaced
+	case bytes.Contains(p, []byte("level=WARN msg=udp.route_miss ")):
 		signal = s.missed
 	}
 	select {

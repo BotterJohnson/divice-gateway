@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -271,7 +270,7 @@ func (o *Outbox) deliver(rec store.CallbackRecord) {
 	status, err := o.post(target, rec)
 	if err == nil && status < http.StatusBadRequest {
 		o.metrics.CallbackDurableSucceeded.Add(1)
-		o.logs.DebugContext(o.ctx, "callback.outbox_delivered", "event", rec.Event, "event_id", rec.EventID, "status", status, "cost", time.Since(start), "url", target)
+		o.logs.DebugContext(logutil.WithTraceID(o.ctx, rec.TraceID), "callback.outbox_delivered", "scope", "http", "event", rec.Event, "event_id", rec.EventID, "status", status, "cost", time.Since(start), "url", target)
 		o.complete(rec)
 		return
 	}
@@ -302,14 +301,14 @@ func (o *Outbox) post(target string, rec store.CallbackRecord) (int, error) {
 		return 0, err
 	}
 	// 忽略响应内容；小响应读完后连接可复用，大响应最多读取 4 KiB。
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	o.logs.ObserveCallback(jobCtx, resp, rec.Event, rec.EventID, rec.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode, nil
 }
 
 // complete 删除已投递记录并保留下游去重标记。
 func (o *Outbox) complete(rec store.CallbackRecord) {
-	ctx, cancel := context.WithTimeout(context.Background(), outboxStoreTimeout)
+	ctx, cancel := context.WithTimeout(logutil.WithTraceID(context.Background(), rec.TraceID), outboxStoreTimeout)
 	defer cancel()
 	if err := o.queue.CompleteCallback(ctx, rec.EventID, rec.Lease, o.cfg.OutboxDedupeTTL); err != nil {
 		// 完成回写失败时租约到期后会再次投递；下游按事件 ID 去重，不会重复结算。
@@ -319,7 +318,7 @@ func (o *Outbox) complete(rec store.CallbackRecord) {
 
 // scheduleRetry 记录失败原因并安排下一次投递，超过上限时转入死信。
 func (o *Outbox) scheduleRetry(rec store.CallbackRecord, status int, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), outboxStoreTimeout)
+	ctx, cancel := context.WithTimeout(logutil.WithTraceID(context.Background(), rec.TraceID), outboxStoreTimeout)
 	defer cancel()
 
 	rec.Attempts++

@@ -7,11 +7,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"gateway-szld/internal/logutil"
 )
 
 // DefaultLocalLoopbackHosts 是线上同机 Nginx 域名/IP，避免走公网回环。
@@ -24,6 +27,7 @@ var DefaultLocalLoopbackHosts = []string{
 
 // Config 控制外部 HTTP 客户端的超时、回环主机和固件下载上限。
 type Config struct {
+	Logger             *slog.Logger
 	LocalLoopbackHosts []string
 	CallbackTimeout    time.Duration
 	HeadTimeout        time.Duration
@@ -33,6 +37,7 @@ type Config struct {
 
 // Client 提供复用连接池的回调发送与固件下载能力。
 type Client struct {
+	logs           *logutil.Limiter
 	callbackClient *http.Client
 	headClient     *http.Client
 	downloadClient *http.Client
@@ -41,6 +46,9 @@ type Client struct {
 
 // New 创建外部 HTTP 客户端；三个用途共用同一带回环拨号的 Transport，按场景设置独立超时。
 func New(cfg Config) *Client {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 	hosts := cfg.LocalLoopbackHosts
 	if len(hosts) == 0 {
 		hosts = DefaultLocalLoopbackHosts
@@ -100,6 +108,7 @@ func New(cfg Config) *Client {
 	}
 
 	return &Client{
+		logs:           logutil.NewLimiter(cfg.Logger),
 		callbackClient: &http.Client{Transport: transport, Timeout: cbTimeout},
 		headClient:     &http.Client{Transport: transport, Timeout: headTimeout},
 		downloadClient: &http.Client{Transport: transport, Timeout: dlTimeout},
@@ -121,7 +130,7 @@ func (c *Client) PostForm(ctx context.Context, targetURL string, formBody string
 		return 0, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	c.logs.ObserveCallback(ctx, resp, "swooleyun", "", formBody)
 	return resp.StatusCode, nil
 }
 

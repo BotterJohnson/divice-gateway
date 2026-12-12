@@ -80,7 +80,7 @@ func (u *Server) forwardPacket(ctx context.Context, pkt udpPacket) {
 		return
 	}
 	if !found {
-		u.logs.DebugContext(traceCtx, "udp.route_miss", "udid", udid)
+		u.logs.LimitedContext(traceCtx, slog.LevelWarn, "udp.route_miss", "udid", udid, "reason", "binding_missing")
 		return
 	}
 
@@ -96,7 +96,9 @@ func (u *Server) forwardPacket(ctx context.Context, pkt udpPacket) {
 	}
 	found, accepted = u.deliver(fd, text.Bytes(), "udp.push_failed")
 	if !found {
-		u.logs.DebugContext(traceCtx, "udp.route_miss", "udid", udid, "fd", fd)
+		u.logs.LimitedContext(traceCtx, slog.LevelWarn, "udp.session_missing", "udid", udid, "fd", fd)
+	} else if !accepted {
+		u.logs.LimitedContext(traceCtx, slog.LevelError, "udp.push_rejected", "udid", udid, "fd", fd)
 	}
 	if accepted {
 		u.logs.DebugContext(traceCtx, "udp.push_accepted", "udid", udid, "fd", fd, "payload_bytes", text.Len())
