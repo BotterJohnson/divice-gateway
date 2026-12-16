@@ -100,7 +100,7 @@ PHP 的 7518 入口加载 `redisreal.php`，由 `Monitor::index` 分派。Go 对
 ### OTA 边界复核
 
 - PHP HEAD 超时 1 秒，Go 默认 2 秒。Go 默认最多 8 个并发、单文件 16 MiB，下载空文件判失败，按设备互斥。工作区实际枚举到 222 个 .bin，最大 786,380 字节，3 个空文件，非空文件中没有长度为 512 整数倍的样本。文件存在不代表当前升级任务引用它。[固件下载](../internal/swooleyun/httpclient/client.go#L145)
-- 块内及整帧均有 CRC，常规块 512 字节，末块补 FF。双方对状态 1、2 重发当前块，默认累计错误超过 5 次失败。PHP 只看时间和状态，Go 还会忽略可解析但与本块不相符的 flag。若设备固定回 0，末块可能超时。 [PHP 应答](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:620) · [Go 应答](../internal/swooleyun/ota/manager.go#L319)
+- 块内及整帧均有 CRC，常规块 512 字节，末块补 FF。双方对状态 1、2 重发当前块，默认累计错误超过 5 次失败。真机 `09C3` 上行应答 `flag` 固定为 `2`（不回显下行 `0`/`1`），Go 现已与 PHP 对齐，仅校验时间和合法 `status`，不再按 `flag` 过滤。 [PHP 应答](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:620) · [Go 应答](../internal/swooleyun/ota/manager.go#L458)
 - PHP 7.1 隔离容器内以本机 HTTP 文件复现原读取循环，512 字节样本读取长度为 `[512,0]`，1024 字节为 `[512,512,0]`。PHP 会把额外空读填成全 FF 末块。Go 直接标记最后一个真实块。HTTP 流何时报告 EOF 与传输分段有关，不能仅按文件大小推断所有线上分块。 [PHP 循环](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:556) · [Go 循环](../internal/swooleyun/ota/manager.go#L222)
 
 ## 验证范围

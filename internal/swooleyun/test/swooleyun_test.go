@@ -395,7 +395,7 @@ func (d *deviceSim) writeJSON(key string, val any) {
 	}
 }
 
-// writeUpdate 模拟设备上报升级进度，flag 供管理器匹配当前分块。
+// writeUpdate 模拟设备上报升级应答（真机 09C3 上行应答 flag 固定为 2）。
 func (d *deviceSim) writeUpdate(macno string, status, flag int) {
 	d.writeJSON(macno+":update", map[string]any{
 		"ctime": time.Now().Unix(), "status": status, "flag": flag,
@@ -1758,7 +1758,7 @@ func assertUpgradeChunk(t *testing.T, frame deviceFrame, wantFlag uint8, wantOff
 	}
 }
 
-// TestUpgradeFlow 覆盖升级接单、固件分块重试、flag 匹配、进度写入、成功回调与状态清理。
+// TestUpgradeFlow 覆盖升级接单、固件分块重试、真机 flag=2 应答消费、进度写入、成功回调与状态清理。
 func TestUpgradeFlow(t *testing.T) {
 	env := newTestEnv(t, envOptions{syncWait: time.Second, chunkTimeout: 3 * time.Second})
 	env.onlineDevice(t, testMacNo)
@@ -1778,19 +1778,22 @@ func TestUpgradeFlow(t *testing.T) {
 		t.Fatalf("HEAD 404 应异步回调 code=0/升级失败, 实际 %s", missingHit.Body)
 	}
 
-	// 第一块首次应答 status=1 触发整块重发；最后一块先上报 flag 不匹配的失败应答再上报匹配应答。
+	// 真机 09C3 上行应答的 flag 固定为 2（不回显下行 0/1）。
+	// 第一块首次应答 status=1 触发整块重发；最后一块先写入过期时间戳的失败应答再写入正常应答。
+	const deviceAckFlag = 2
 	env.device.setUpgradeHandler(func(frame deviceFrame, attempt int, speed string) {
 		offset := binary.BigEndian.Uint32(frame.Payload[3:7])
-		flag := frame.Payload[0]
 		if offset == 0 && attempt == 1 {
-			env.device.writeUpdate(testMacNo, 1, int(flag))
+			env.device.writeUpdate(testMacNo, 1, deviceAckFlag)
 			return
 		}
 		if offset == 512 {
-			env.device.writeUpdate(testMacNo, 3, 0)
+			env.device.writeJSON(testMacNo+":update", map[string]any{
+				"ctime": time.Now().Unix() - 10, "status": 3, "flag": deviceAckFlag,
+			})
 			time.Sleep(80 * time.Millisecond)
 		}
-		env.device.writeUpdate(testMacNo, 0, int(flag))
+		env.device.writeUpdate(testMacNo, 0, deviceAckFlag)
 	})
 
 	resp = env.post(t, "/api/shouhuojictl/upgrade", url.Values{
@@ -1811,7 +1814,7 @@ func TestUpgradeFlow(t *testing.T) {
 		t.Fatalf("升级成功回调内容异常: %s", hit.Body)
 	}
 	if count := env.callbacks.count("/callback/ota"); count != 1 {
-		t.Fatalf("只应有一次成功回调, 实际 %d 次（flag 不匹配的应答不应被消费）", count)
+		t.Fatalf("只应有一次成功回调, 实际 %d 次（过期应答不应被消费）", count)
 	}
 
 	frames := env.device.waitFrames(t, cmdUpgrade, 3, 2*time.Second)

@@ -463,12 +463,9 @@ func (m *Manager) sendAndWaitChunk(ctx context.Context, macno string, flag uint8
 			if !statusOK {
 				continue
 			}
-			// 若设备应答包含 flag 字段，须与当前块标志匹配，防止消费不同阶段的迟到应答。
-			if rawFlag, hasFlag := res["flag"]; hasFlag {
-				if ackFlag, ok := store.FlexInt64OK(rawFlag); ok && ackFlag != int64(flag) {
-					continue
-				}
-			}
+			// COMPAT: 对齐原 PHP ShouhuojiCtl::updatecommand (ShouhuojiCtl.php:622-627)，不校验应答中的 flag。
+			// 真机 09C3 上行应答的 flag 为设备应答标识（生产实测为 2），并非回显下行分块标志（0=中间块/1=末块），
+			// 若与下行 flag 比对会导致所有分块应答被跳过直至超时。
 			_ = m.store.DeleteIfEqual(ctx, macno+":update", rawStr)
 			return int(statusVal)
 		}
