@@ -172,7 +172,7 @@ JSON 列表示写入 Redis 与回调表单时的形态；"协议位置"中的 `+
 | `09C6`（普通设备） | 模式 / 运行状态上报 | 无 | 读 `<macno>_mtype`（DB 0）；写 `<macno>:09C6`（DB 0，`{"ctime","data"}`） | `.../type/mode`（`LaneCritical`） | [handleMode](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L396-L433) |
 | `09C6`（床垫） | 模式上报（床垫布局） | 无 | 同上 | `.../type/mode_matt`（`LaneCritical`） | 同上 |
 | `09C6`（智能床） | 模式上报（智能床布局） | 无 | 同上 | `.../type/mode_bed`（`LaneCritical`） | 同上 |
-| `09C8` | 高德定位应答 | 无 | 写 `<macno>:09C8`（DB 0，`{"ctime","data"}`） | 无 | [handleAmap](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L437-L448) |
+| `09C8` | 高德定位应答 | 无 | 写 `<macno>:09C8`（DB 0，`{"ctime","data"}`） | 启用后与 `0902` 共用[有效位置回调](设备定位.md) | [handleAmap](../internal/redisyun/handler/handler.go) |
 | `09CB` | 处方频率表应答 | 无 | 写 `<macno>:09CB`（DB 0，`{"ctime","data"}`） | 无 | [handlePrescriptionReply](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L451-L466) |
 | `088A` | 电源 / 时长上报应答 | 无 | 写 `<macno>:088A`（DB 0，`{"ctime","data"}`） | 无 | [handleDeviceResponse](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L470-L495) |
 | `0084` / `0004` | 设备上报当前服务器地址与端口 | 无 | 写 `<macno>:0084` 或 `<macno>:0004`（DB 0） | 无（仅 `device.server_info` INFO 日志） | 同上 |
@@ -206,6 +206,8 @@ DB 12 的设备状态键为 `REDISYUN_DEVICE_PREFIX`（默认 `gdnjzncdxt_`）+ 
 - 回调表单为字段平铺，无外层包装。
 
 ### 4.2 `0902` 心跳（三种机型共用 `09 02` 指令码）
+
+启用[设备定位](设备定位.md)后，三类完整扩展心跳都从原解析结果取经纬度。原心跳回调照常发送，只有首次或变化的有效位置进入独立队列。`0902` 中的运行状态与定位是否成功无关。
 
 共同前提：`data[AddrLen+18] == 0x09` 才认为是扩展心跳，否则不写 `:jump`、不发回调，但**仍然回 `0902` 应答**（[hasExtendedHeartbeat](file:///D:/go-project/gateway-szld/internal/redisyun/protocol/parser.go#L113-L118)）。心跳字段的基址是固定绝对值 `29`（隐含 `AddrLen=8`，即数据域 `+11`），下表"偏移"即相对该基址。
 
@@ -403,7 +405,7 @@ DB 12 的设备状态键为 `REDISYUN_DEVICE_PREFIX`（默认 `gdnjzncdxt_`）+ 
 | `+1..+14` | `19..32` | 14 | `lat` | `string` | 纬度 ASCII，遇 `0x00` 截断 |
 | `+15..+28` | `33..46` | 14 | `lng` | `string` | 经度 ASCII，遇 `0x00` 截断 |
 
-短包阈值 `AddrLen+39`（8 字节地址即 47B）。
+原应答缓存的短包告警阈值为 `AddrLen+39`（8 字节地址即 47B）。新增定位保存还要求末尾两个 CRC 字节完整，最少 `AddrLen+41`（长地址 49B），声明长度正确、CRC 通过且 `status=0`。双零或缺任意一项沿用上次有效点。
 
 ### 4.9 `09CB` 处方频率表应答（[ParsePrescriptionReply](file:///D:/go-project/gateway-szld/internal/redisyun/protocol/parser.go#L488-L498)）
 

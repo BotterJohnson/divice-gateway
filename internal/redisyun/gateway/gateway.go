@@ -6,10 +6,12 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"time"
 
 	"gateway-szld/internal/logutil"
 	"gateway-szld/internal/redisyun/callback"
 	"gateway-szld/internal/redisyun/handler"
+	"gateway-szld/internal/redisyun/location"
 	"gateway-szld/internal/redisyun/metrics"
 	"gateway-szld/internal/redisyun/store"
 	"gateway-szld/internal/redisyun/udp"
@@ -40,6 +42,9 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		return nil, errors.New("redisyun 启动需要 Redis 存储")
 	}
 
+	if err := cfg.validateLocation(); err != nil {
+		return nil, err
+	}
 	logs := logutil.NewLimiter(logger)
 	m := &metrics.Metrics{} // 维护 记录收包 等信息
 	st.SetMetrics(m)
@@ -70,28 +75,47 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 	cb := callback.NewDispatcher(cbCfg, logs, m) // 定义回调器
 	outbox := callback.NewOutbox(cbCfg, st, logs, m)
 
-	h := handler.NewHandler(handler.Config{
-		EchoUnknownPacket: cfg.EchoUnknownPacket,
-	}, st, cb, outbox, logger, logs, m) // 定义处理器
+	hc := handler.Config{EchoUnknownPacket: cfg.EchoUnknownPacket}
+	var geo *callback.Outbox
+	if cfg.LocationURL != "" {
+		var tracker location.Tracker
+		geoCfg := cbCfg
+		geoCfg.Location = &callback.LocationTarget{URL: cfg.LocationURL, Token: cfg.LocationToken, Settled: tracker.Settle}
+		// 限制集中上电时的定位并发，交易投递仍拥有原来的全部 worker。
+		geoCfg.OutboxWorkers = 2
+		geo = callback.NewOutbox(geoCfg, store.NewLocationQueue(st), logs, m)
+		// 重复点只访问内存。首报和变更等待一次有时限的入队，HTTP 和逆地理编码不阻塞 UDP。
+		hc.ReportLocation = func(ctx context.Context, mac, source string, p location.Point, at time.Time) error {
+			return tracker.Observe(ctx, mac, source, p, at, geo.Publish)
+		}
+	}
+	h := handler.NewHandler(hc, st, cb, outbox, logger, logs, m)
 
 	// 回调通道与待投队列共用关停期限并发排空，避免一方耗尽期限后另一方被迫中断。
 	onDrain := func(drainCtx context.Context) error {
 		var (
 			wg        sync.WaitGroup
 			outboxErr error
+			geoErr    error
 			cbErr     error
 		)
+		if geo != nil {
+			// 定位单独排空，超时由 Redis 租约恢复。
+			wg.Go(func() { geoErr = geo.Close(drainCtx) })
+		}
 		wg.Add(2)
+		// 交易投递与其他回调共享同一个关停期限。
 		go func() {
 			defer wg.Done()
 			outboxErr = outbox.Close(drainCtx)
 		}()
+		// 排空普通心跳和高优先级回调。
 		go func() {
 			defer wg.Done()
 			cbErr = cb.Close(drainCtx)
 		}()
 		wg.Wait()
-		return errors.Join(outboxErr, cbErr)
+		return errors.Join(outboxErr, cbErr, geoErr)
 	}
 
 	srv, err := udp.StartServer(ctx, udp.Config{
@@ -104,14 +128,14 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		Workers:           cfg.Workers,
 		MaxPendingBytes:   cfg.MaxPendingBytes,
 		CoalesceHeartbeat: cfg.CoalesceHeartbeat,
+		PreserveLocations: geo != nil,
 		Shards:            cfg.Shards,
 		ShardQueueSize:    cfg.ShardQueueSize,
 		EchoUnknownPacket: cfg.EchoUnknownPacket,
 		ShutdownTimeout:   cfg.ShutdownTimeout,
 	}, h, logger, logs, m, onDrain) // 启动udp 并 传入参数
 	if err != nil {
-		_ = outbox.Close(context.Background())
-		_ = cb.Close(context.Background())
+		_ = onDrain(context.Background())
 		return nil, err
 	}
 	return srv, nil

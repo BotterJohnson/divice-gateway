@@ -205,6 +205,17 @@ func (s *Store) SaveCallback(ctx context.Context, rec CallbackRecord, monitorKey
 // ClaimCallbacks 认领最多 limit 条到期记录，并为每条获取租约。
 // 租约在进程异常退出后自动过期，其他实例或重启后的进程可再次认领。
 func (s *Store) ClaimCallbacks(ctx context.Context, due time.Time, limit int, leaseTTL time.Duration, owner string) ([]CallbackRecord, error) {
+	return s.claimFrom(ctx, due, limit, leaseTTL, owner, callbackKeyPrefix, s)
+}
+
+// leaseManager 负责清理指定队列的失效记录或释放租约，定位队列还需要推进同设备的下一条。
+type leaseManager interface {
+	DropCallback(context.Context, string, string) error
+	ReleaseCallback(context.Context, string, string) error
+}
+
+// claimFrom 复用租约和容错逻辑，交易与定位各自只认领本队列的记录。
+func (s *Store) claimFrom(ctx context.Context, due time.Time, limit int, leaseTTL time.Duration, owner, prefix string, queue leaseManager) ([]CallbackRecord, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -212,8 +223,8 @@ func (s *Store) ClaimCallbacks(ctx context.Context, due time.Time, limit int, le
 		leaseTTL = 30 * time.Second
 	}
 
-	res, err := s.callbackEval(ctx, "claim", claimCallbacksScript, []string{callbackPendingKey},
-		due.UnixMilli(), limit, leaseTTL.Milliseconds(), callbackKeyPrefix+"lease:", owner)
+	res, err := s.callbackEval(ctx, "claim", claimCallbacksScript, []string{prefix + "pending"},
+		due.UnixMilli(), limit, leaseTTL.Milliseconds(), prefix+"lease:", owner)
 	if err != nil {
 		return nil, err
 	}
@@ -221,14 +232,14 @@ func (s *Store) ClaimCallbacks(ctx context.Context, due time.Time, limit int, le
 	records := make([]CallbackRecord, 0, len(ids))
 	var firstErr error
 	for _, id := range ids {
-		rec, err := s.loadCallback(ctx, id)
+		rec, err := s.loadCallbackAt(ctx, prefix, id)
 		if err != nil {
 			if errors.Is(err, ErrCallbackRecordInvalid) || errors.Is(err, redis.Nil) {
 				// 内容缺失或损坏时清理孤立索引，避免它一直占据到期队列。
-				_ = s.DropCallback(context.WithoutCancel(ctx), id, owner)
+				_ = queue.DropCallback(context.WithoutCancel(ctx), id, owner)
 			} else {
 				// Redis 瞬时故障不能当作内容缺失，释放租约后留待下次认领。
-				_ = s.ReleaseCallback(context.WithoutCancel(ctx), id, owner)
+				_ = queue.ReleaseCallback(context.WithoutCancel(ctx), id, owner)
 			}
 			if firstErr == nil {
 				firstErr = err
@@ -309,13 +320,18 @@ func (s *Store) DropCallback(ctx context.Context, eventID, owner string) error {
 
 // loadCallback 读取单条待投记录；记录键已过期时返回 redis.Nil，内容损坏时返回 ErrCallbackRecordInvalid。
 func (s *Store) loadCallback(ctx context.Context, eventID string) (CallbackRecord, error) {
+	return s.loadCallbackAt(ctx, callbackKeyPrefix, eventID)
+}
+
+// loadCallbackAt 按队列前缀读取内容，核对事件号，避免损坏的记录误删另一条任务。
+func (s *Store) loadCallbackAt(ctx context.Context, prefix, eventID string) (CallbackRecord, error) {
 	token, ok := s.mainBreaker.Allow()
 	if !ok {
 		return CallbackRecord{}, ErrCircuitOpen
 	}
 	rctx, cancel := s.withTimeout(ctx)
 	defer cancel()
-	raw, err := s.main.Get(rctx, callbackJobKey(eventID))
+	raw, err := s.main.Get(rctx, prefix+"job:"+eventID)
 	if err != nil {
 		s.recordMainFailure(ctx, token, err)
 		return CallbackRecord{}, err
@@ -326,7 +342,7 @@ func (s *Store) loadCallback(ctx context.Context, eventID string) (CallbackRecor
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		return CallbackRecord{}, fmt.Errorf("%w: 解析 %s 失败: %v", ErrCallbackRecordInvalid, eventID, err)
 	}
-	if rec.EventID == "" || rec.URL == "" {
+	if rec.EventID == "" || rec.EventID != eventID || rec.URL == "" {
 		return CallbackRecord{}, fmt.Errorf("%w: %s 缺少事件 ID 或地址", ErrCallbackRecordInvalid, eventID)
 	}
 	return rec, nil

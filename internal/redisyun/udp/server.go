@@ -75,6 +75,7 @@ type Config struct {
 	// 仅合并紧挨队尾、同来源地址、CRC/长度正常且同类型（基础心跳与 >=106B 完整扩展心跳互不覆盖）的 0902 心跳；
 	// 其他所有指令（登录、交易、升级、模式等）一律不合并，也绝不跨越中间事件。
 	CoalesceHeartbeat bool
+	PreserveLocations bool // 开启定位时保留队尾不同坐标的扩展心跳。
 
 	// 兼容旧配置字段：Shards 在 Workers<=0 时作为回落值；ShardQueueSize 仅保留兼容，不再触发 256 满即丢。
 	Shards         int
@@ -210,6 +211,8 @@ func StartServer(ctx context.Context, cfg Config, h PacketHandler, logger *slog.
 			m.PacketsCoalesced.Add(1)
 		},
 	)
+
+	sched.preserveLocations = cfg.PreserveLocations
 
 	// 5. 初始化独立的入队上下文与业务处理上下文，并探测 handler 支持的快速路径接口。
 	readEnqueueCtx, readEnqueueCancel := context.WithCancel(context.Background())

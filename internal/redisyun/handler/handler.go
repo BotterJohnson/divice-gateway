@@ -14,6 +14,7 @@ import (
 
 	"gateway-szld/internal/logutil"
 	"gateway-szld/internal/redisyun/callback"
+	"gateway-szld/internal/redisyun/location"
 	"gateway-szld/internal/redisyun/metrics"
 	"gateway-szld/internal/redisyun/protocol"
 	"gateway-szld/internal/redisyun/store"
@@ -38,7 +39,8 @@ const (
 
 // Config 描述业务处理器的可配置行为。
 type Config struct {
-	EchoUnknownPacket bool // REDISYUN_ECHO_UNKNOWN，开启后向非设备 UDP 报文返回 Received:<原文>。
+	ReportLocation    func(context.Context, string, string, location.Point, time.Time) error // 为空时不启用额外定位处理。
+	EchoUnknownPacket bool                                                                   // REDISYUN_ECHO_UNKNOWN，开启后向非设备 UDP 报文返回 Received:<原文>。
 }
 
 // Handler 负责单帧设备报文解析、Redis 读写、异步回调投递与应答帧生成。
@@ -106,7 +108,7 @@ func (h *Handler) HandleHeaderError(ctx context.Context, data []byte, remote *ne
 // HandleParsedPacket 处理已由收包侧解析过帧头的设备报文，避免重复调用 ParseFrameHeader。
 func (h *Handler) HandleParsedPacket(ctx context.Context, data []byte, remote *net.UDPAddr, hdr protocol.FrameHeader) [][]byte {
 	// COMPAT: PHP redisreal.php:16-39 未对上行帧做 CRC16 或声明长度自检；
-	// Go 额外记录 CRCMismatches/LenMismatches 指标与日志，但保持不阻断业务处理。
+	// Go 记录校验指标与日志，原有业务仍照常处理。只有新增的位置持久化要求通过校验。
 	if !hdr.CRCMatch {
 		h.metrics.CRCMismatches.Add(1)
 		h.logs.LimitedContext(ctx, slog.LevelWarn, "packet.crc_mismatch",
@@ -233,6 +235,7 @@ func (h *Handler) handleLogon(ctx context.Context, data []byte, hdr protocol.Fra
 // handleHeartbeat 根据缓存的设备型号处理扩展状态，并用状态库决定心跳应答中的设备状态。
 // 状态键缺失或查询失败时，仍按默认状态生成应答。
 // 型号缺失时走普通设备分支。基础心跳仍回 ACK，只有扩展心跳才写 :jump 并投递回调。
+// 三类心跳共用定位过滤逻辑，运行状态不影响坐标采集。
 func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) [][]byte {
 	macno := hdr.MacNo.String()
 
@@ -255,6 +258,7 @@ func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol
 			body := protocol.EncodePHPForm(payload)
 			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_matt", urlCBDBeatMatt, body, callback.LaneHeartbeat, false))
 			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_matt", urlGZHBeatMatt, body, callback.LaneHeartbeat, false))
+			h.observeLocation(ctx, hdr, payload, !short)
 		}
 	case isBedMType(mtype):
 		if payload, ok, short := protocol.ParseBeatBed(data, hdr); ok {
@@ -268,6 +272,7 @@ func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol
 			body := protocol.EncodePHPForm(payload)
 			// 沿用 PHP redisreal.php:536-537 行为：床心跳仅回调 cbd，不回调 gzh。
 			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_bed", urlCBDBeatBed, body, callback.LaneHeartbeat, false))
+			h.observeLocation(ctx, hdr, payload, !short)
 		}
 	default:
 		if payload, ok, short := protocol.ParseBeatDefault(data, hdr); ok {
@@ -281,6 +286,7 @@ func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol
 			body := protocol.EncodePHPForm(payload)
 			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat", urlCBDBeat, body, callback.LaneHeartbeat, false))
 			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat", urlGZHBeat, body, callback.LaneHeartbeat, false))
+			h.observeLocation(ctx, hdr, payload, !short)
 		}
 	}
 
@@ -513,7 +519,27 @@ func (h *Handler) handleMode(ctx context.Context, data []byte, hdr protocol.Fram
 	h.callbacks.Enqueue(h.newCallbackJob(ctx, event, cbURL, protocol.EncodePHPForm(payload), callback.LaneCritical, false))
 }
 
-// handleAmap 将设备定位应答保存到与 09C8 指令对应的主库键。
+// observeLocation 复用现有协议解析结果，仅对完整且校验通过的帧做定位处理。
+func (h *Handler) observeLocation(ctx context.Context, hdr protocol.FrameHeader, payload map[string]any, complete bool) {
+	if h.cfg.ReportLocation == nil || !complete || !hdr.LenMatch || !hdr.CRCMatch {
+		return
+	}
+	lng, _ := payload["lng"].(string)
+	lat, _ := payload["lat"].(string)
+	p, ok := location.ParsePoint(lng, lat)
+	if !ok {
+		return
+	}
+	received := logutil.TraceStartFromContext(ctx)
+	if received.IsZero() {
+		received = h.nowFn()
+	}
+	if err := h.cfg.ReportLocation(ctx, hdr.MacNo.String(), hdr.CmdHex, p, received); err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "location.enqueue_failed", "macno", hdr.MacNo.String(), "source", hdr.CmdHex, "error", err)
+	}
+}
+
+// handleAmap 始终保存原 09C8 应答供手动操作读取，只有定位成功的完整帧才尝试更新历史。
 // 按下发端约定，坐标位于 data，外层 ctime 记录服务端接收时间。
 func (h *Handler) handleAmap(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
 	macno := hdr.MacNo.String()
@@ -525,7 +551,8 @@ func (h *Handler) handleAmap(ctx context.Context, data []byte, hdr protocol.Fram
 		h.metrics.RedisErrors.Add(1)
 		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_09C8_failed", "macno", macno, "error", err)
 	}
-	h.logger.InfoContext(ctx, "device.amap", "macno", macno, "lat", payload["lat"], "lng", payload["lng"])
+	h.observeLocation(ctx, hdr, payload, !short && protocol.CompleteAmap(data, hdr) && payload["status"] == 0)
+	h.logger.InfoContext(ctx, "device.amap", "macno", macno, "status", payload["status"])
 }
 
 // handlePrescriptionReply 保存处方频率表应答，供下发端按 09CB 指令查询结果。

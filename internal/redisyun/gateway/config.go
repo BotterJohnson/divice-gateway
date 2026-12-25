@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -45,6 +46,8 @@ type Config struct {
 
 	// 异步 HTTP 回调配置。
 	// 设置 CallbackURL 后，选中的固定域名保留原路径并舍弃原查询参数，另一个固定域名跳过投递。
+	LocationURL            string        // 仅定位回调使用的完整地址，留空关闭。
+	LocationToken          string        // 定位专用共享令牌，不写入日志和队列。
 	CallbackURL            string        // 可选的测试回调基地址。
 	CallbackHost           string        // 开启改写时选用的原始回调域名。
 	CallbackDialTimeout    time.Duration // 建立 TCP 连接的超时。
@@ -295,6 +298,8 @@ func LoadConfig(envFile string) (Config, error) {
 		DeviceRedis:            deviceRedis,
 		DevicePrefix:           lookupSetting(values, "gdnjzncdxt_", "REDISYUN_DEVICE_PREFIX"),
 		RedisTimeout:           500 * time.Millisecond,
+		LocationURL:            strings.TrimSpace(lookupSetting(values, "", "REDISYUN_LOCATION_URL")),
+		LocationToken:          strings.TrimSpace(lookupSetting(values, "", "SZLD_GEO_TOKEN")),
 		CallbackURL:            strings.TrimSpace(lookupSetting(values, "", "DEVICE_CALLBACK_URL")),
 		CallbackHost:           strings.TrimSpace(lookupSetting(values, "cbd.cbdjj.com", "DEVICE_CALLBACK_HOST")),
 		CallbackDialTimeout:    5 * time.Second,
@@ -322,7 +327,29 @@ func LoadConfig(envFile string) (Config, error) {
 		EchoUnknownPacket:      echoUnknown,
 		ShutdownTimeout:        10 * time.Second,
 	}
+	if err := cfg.validateLocation(); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+// validateLocation 只允许固定路径，明文 HTTP 仅用于同机回环，避免令牌随错误配置流出。
+func (cfg Config) validateLocation() error {
+	if cfg.LocationURL == "" {
+		return nil
+	}
+	u, err := url.Parse(cfg.LocationURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.EscapedPath() != "/api/device_location/report" {
+		return errors.New("REDISYUN_LOCATION_URL 必须是本站设备定位回调完整地址")
+	}
+	loopback := net.ParseIP(u.Hostname()).IsLoopback() || strings.EqualFold(u.Hostname(), "localhost")
+	if u.Scheme != "https" && !(loopback && u.Scheme == "http") {
+		return errors.New("定位回调仅允许 HTTPS 或本机回环 HTTP")
+	}
+	if len(cfg.LocationToken) < 32 || strings.ContainsAny(cfg.LocationToken, "\r\n\x00") {
+		return errors.New("SZLD_GEO_TOKEN 需要至少 32 字节的单行密钥")
+	}
+	return nil
 }
 
 // lookupKeyAcrossSources 按“进程环境优先于 .env”查找单个配置键。

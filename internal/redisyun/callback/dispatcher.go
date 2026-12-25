@@ -26,8 +26,9 @@ const (
 
 // Config 描述异步 HTTP 回调分发器的运行参数。
 type Config struct {
-	CallbackURL  string // 选中的固定目标改用此基地址和原路径，留空时保留原地址。
-	CallbackHost string // 改写时允许的原始 CBD 或 GZH 域名，另一个固定域名跳过投递。
+	Location     *LocationTarget // 仅独立定位待投队列设置，订单及普通心跳保持为空。
+	CallbackURL  string          // 选中的固定目标改用此基地址和原路径，留空时保留原地址。
+	CallbackHost string          // 改写时允许的原始 CBD 或 GZH 域名，另一个固定域名跳过投递。
 
 	CallbackDialTimeout    time.Duration // 建立 TCP 连接的时限。
 	CallbackRequestTimeout time.Duration // 整次 HTTP 请求的时限，含重定向和读取响应体。

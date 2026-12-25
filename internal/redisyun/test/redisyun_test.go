@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -38,11 +39,18 @@ type capturedCallback struct {
 // 返回的锁保护回调记录，因为 HTTP worker 会继续异步写入。
 func newTestEnv(t *testing.T, echoUnknown bool, withRelay bool) (*udp.Server, *miniredis.Miniredis, *[]capturedCallback, *sync.Mutex, context.CancelFunc) {
 	t.Helper()
+	return newConfiguredTestEnv(t, echoUnknown, withRelay, false)
+}
+
+// newConfiguredTestEnv 可选开启定位，其他用例沿用原有回调和关闭定位的默认配置。
+func newConfiguredTestEnv(t *testing.T, echoUnknown, withRelay, locations bool) (*udp.Server, *miniredis.Miniredis, *[]capturedCallback, *sync.Mutex, context.CancelFunc) {
+	t.Helper()
 
 	mr := miniredis.RunT(t)
 
 	var mu sync.Mutex
 	var captured []capturedCallback
+	// 复用测试接收器，定位需返回业务回执，其他回调沿用原响应。
 	cbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bodyBytes, _ := io.ReadAll(r.Body)
 		body := string(bodyBytes)
@@ -55,6 +63,18 @@ func newTestEnv(t *testing.T, echoUnknown bool, withRelay bool) (*udp.Server, *m
 			EventID: r.Header.Get("X-Gateway-Event-Id"),
 		})
 		mu.Unlock()
+		if r.URL.Path == locationPath {
+			if !locations || r.Header.Get("X-Location-Token") != testLocationToken {
+				t.Error("定位鉴权异常")
+				w.WriteHeader(403)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"code":1,"data":{"event_id":%q,"result":"changed"}}`, r.Header.Get("X-Gateway-Event-Id"))
+			return
+		}
+		if r.Header.Get("X-Location-Token") != "" {
+			t.Error("普通回调不应携带定位令牌")
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -67,6 +87,7 @@ func newTestEnv(t *testing.T, echoUnknown bool, withRelay bool) (*udp.Server, *m
 		cancel()
 		t.Fatalf("连接 miniredis DB 0 失败: %v", err)
 	}
+	// 释放测试主库连接。
 	t.Cleanup(func() { _ = mainRedis.Close() })
 
 	deviceRedis, err := redisclient.NewRedisUtil(ctx, redisclient.RedisConfig{Addr: mr.Addr(), DB: 12})
@@ -74,6 +95,7 @@ func newTestEnv(t *testing.T, echoUnknown bool, withRelay bool) (*udp.Server, *m
 		cancel()
 		t.Fatalf("连接 miniredis DB 12 失败: %v", err)
 	}
+	// 释放测试设备状态库连接。
 	t.Cleanup(func() { _ = deviceRedis.Close() })
 
 	cfg := gateway.Config{
@@ -96,6 +118,12 @@ func newTestEnv(t *testing.T, echoUnknown bool, withRelay bool) (*udp.Server, *m
 		EchoUnknownPacket:      echoUnknown,
 		ShutdownTimeout:        3 * time.Second,
 	}
+	if locations {
+		cfg.LocationURL = cbServer.URL + locationPath
+		cfg.LocationToken = testLocationToken
+		cfg.OutboxPollInterval = 10 * time.Millisecond
+		cfg.CoalesceHeartbeat = true
+	}
 	if withRelay {
 		cfg.RelayHost = "127.0.0.1"
 		cfg.RelayBind = "127.0.0.1"
@@ -110,6 +138,7 @@ func newTestEnv(t *testing.T, echoUnknown bool, withRelay bool) (*udp.Server, *m
 		cancel()
 		t.Fatalf("启动 redisyun 服务失败: %v", err)
 	}
+	// 先停止接收，再限时排空回调。
 	t.Cleanup(func() {
 		cancel()
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)

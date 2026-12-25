@@ -1,4 +1,4 @@
-// 本文件实现交易回调的可靠投递：DB0 待投记录、租约认领、有限并发、重试与死信、关停释放。
+// 本文件实现交易和定位回调的可靠投递：DB0 待投记录、租约认领、有限并发、重试与死信、关停释放。
 // 交易回调先原子落库再删除开机监控，HTTP 失败、队列压力和进程重启都由待投队列补投。
 package callback
 
@@ -38,8 +38,8 @@ type DurableQueue interface {
 	ReleaseCallback(ctx context.Context, eventID, owner string) error
 }
 
-// TransactionEvent 是一次需要可靠投递的交易回调。
-// EventID 必须由设备报文中的稳定字段生成，重复报文得到相同 ID。
+// TransactionEvent 是一次需要可靠投递的回调。
+// 交易事件号来自稳定报文字段，定位事件号在首次观察到变化时生成，重试时均保持不变。
 type TransactionEvent struct {
 	EventID    string // 稳定事件 ID，同一业务事件重复到达时保持不变。
 	Event      string // 业务事件名，用于日志和排查。
@@ -67,7 +67,7 @@ type Outbox struct {
 	wg      sync.WaitGroup            // 等待轮询与投递协程退出。
 }
 
-// NewOutbox 创建交易回调可靠投递器并启动轮询与投递协程。
+// NewOutbox 按队列创建可靠投递器并启动轮询与投递协程，定位请求禁止跨地址重定向。
 func NewOutbox(cfg Config, queue DurableQueue, logs *logutil.Limiter, m *metrics.Metrics) *Outbox {
 	cfg = withOutboxDefaults(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -85,6 +85,10 @@ func NewOutbox(cfg Config, queue DurableQueue, logs *logutil.Limiter, m *metrics
 		stopCh:  make(chan struct{}),
 	}
 
+	if cfg.Location != nil {
+		// 禁止把定位令牌或表单随重定向发给其他目标。
+		o.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	o.wg.Go(o.runPoller)
 	for range cfg.OutboxWorkers {
 		o.wg.Go(o.runWorker)
@@ -258,26 +262,30 @@ func (o *Outbox) deliver(rec store.CallbackRecord) {
 		return
 	}
 	target, ok := rewriteCallbackURL(o.cfg.CallbackURL, o.cfg.CallbackHost, rec.URL)
+	if o.cfg.Location != nil {
+		target, ok = o.cfg.Location.URL, true
+	}
 	if !ok {
 		// 配置要求跳过该目标，记录已没有投递价值，直接完成以免永久占用队列。
 		o.metrics.CallbackDurableSkipped.Add(1)
 		o.logs.LimitedContext(o.ctx, slog.LevelInfo, "callback.outbox_target_skipped", "event", rec.Event, "event_id", rec.EventID, "url", rec.URL)
-		o.complete(rec)
+		o.complete(rec, false)
 		return
 	}
 
 	start := time.Now()
 	status, err := o.post(target, rec)
-	if err == nil && status < http.StatusBadRequest {
+	stale := errors.Is(err, errLocationStale)
+	if (err == nil || stale) && status < http.StatusBadRequest {
 		o.metrics.CallbackDurableSucceeded.Add(1)
 		o.logs.DebugContext(logutil.WithTraceID(o.ctx, rec.TraceID), "callback.outbox_delivered", "scope", "http", "event", rec.Event, "event_id", rec.EventID, "status", status, "cost", time.Since(start), "url", target)
-		o.complete(rec)
+		o.complete(rec, !stale)
 		return
 	}
 	o.scheduleRetry(rec, status, err)
 }
 
-// post 发送一次交易回调，返回 HTTP 状态码；网络错误时状态码为 0。
+// post 仅在定位请求中注入专用令牌并核对业务回执。网络错误时状态码为 0。
 func (o *Outbox) post(target string, rec store.CallbackRecord) (int, error) {
 	jobCtx := logutil.WithTraceID(o.ctx, rec.TraceID)
 	req, err := http.NewRequestWithContext(jobCtx, http.MethodPost, target, strings.NewReader(rec.Body))
@@ -295,25 +303,34 @@ func (o *Outbox) post(target string, rec store.CallbackRecord) (int, error) {
 	// 补投沿用首次入队时间，避免迟到的开机通知覆盖停机状态。
 	req.Header.Set("X-Gateway-Created-Ms", fmt.Sprint(rec.CreatedAt))
 	req.Header.Set("User-Agent", defaultUserAgent)
+	if o.cfg.Location != nil {
+		req.Header.Set("X-Location-Token", o.cfg.Location.Token)
+	}
 
 	resp, err := o.client.Do(req)
 	if err != nil {
 		return 0, err
 	}
-	// 忽略响应内容；小响应读完后连接可复用，大响应最多读取 4 KiB。
+	if o.cfg.Location != nil {
+		defer resp.Body.Close()
+		return resp.StatusCode, checkLocationResponse(resp, rec.EventID)
+	}
+	// 交易回调保持原有应答观测逻辑。
 	o.logs.ObserveCallback(jobCtx, resp, rec.Event, rec.EventID, rec.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode, nil
 }
 
-// complete 删除已投递记录并保留下游去重标记。
-func (o *Outbox) complete(rec store.CallbackRecord) {
+// complete 删除已投递记录并保留去重标记，过时的定位事件不能写入已确认缓存。
+func (o *Outbox) complete(rec store.CallbackRecord, accepted bool) {
 	ctx, cancel := context.WithTimeout(logutil.WithTraceID(context.Background(), rec.TraceID), outboxStoreTimeout)
 	defer cancel()
 	if err := o.queue.CompleteCallback(ctx, rec.EventID, rec.Lease, o.cfg.OutboxDedupeTTL); err != nil {
 		// 完成回写失败时租约到期后会再次投递；下游按事件 ID 去重，不会重复结算。
 		o.logs.LimitedContext(ctx, slog.LevelError, "callback.outbox_complete_failed", "event", rec.Event, "event_id", rec.EventID, "error", err)
+		return
 	}
+	o.settleLocation(rec.Body, rec.EventID, accepted)
 }
 
 // scheduleRetry 记录失败原因并安排下一次投递，超过上限时转入死信。
@@ -328,6 +345,7 @@ func (o *Outbox) scheduleRetry(rec store.CallbackRecord, status int, err error) 
 			o.logs.LimitedContext(ctx, slog.LevelError, "callback.outbox_dead_write_failed", "event", rec.Event, "event_id", rec.EventID, "error", err)
 			return
 		}
+		o.settleLocation(rec.Body, rec.EventID, false)
 		o.metrics.CallbackDurableDead.Add(1)
 		o.logs.LimitedContext(ctx, slog.LevelError, "callback.outbox_dead_letter", "event", rec.Event, "event_id", rec.EventID, "attempts", rec.Attempts, "status", status, "error", rec.LastError)
 		return

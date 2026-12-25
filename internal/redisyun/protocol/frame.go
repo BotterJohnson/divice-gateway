@@ -117,9 +117,9 @@ type FrameHeader struct {
 	CmdLow byte
 	// CmdHex 是指令的 4 位大写十六进制文本，如 "09C1"。
 	CmdHex string
-	// CRCMatch 表示帧尾 2 字节大端 CRC16 与前面字节的校验值一致，仅作观测。
+	// CRCMatch 表示帧尾 CRC16 正确，原业务仅记录异常，定位持久化及心跳合并要求通过。
 	CRCMatch bool
-	// LenMatch 表示报文实际长度与该帧声明长度吻合，仅作观测。
+	// LenMatch 表示帧长与声明值一致，定位持久化及心跳合并要求通过。
 	LenMatch bool
 }
 

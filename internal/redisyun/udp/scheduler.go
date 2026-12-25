@@ -88,6 +88,7 @@ type deviceScheduler struct {
 	softWatermark int64                 // 软水位，超过时回调告警。
 
 	coalesceHeartbeat bool                               // 是否允许合并队尾心跳报文。
+	preserveLocations bool                               // 定位开启后禁止不同坐标互相覆盖。
 	onSoftWatermark   func(pendingBytes, maxBytes int64) // 越过软水位时的回调，在锁外执行。
 	onBackpressure    func(pendingBytes, maxBytes int64) // 触发背压等待前的回调，在锁外执行。
 	onCoalesced       func()                             // 成功合并一条心跳后的回调，在锁外执行。
@@ -134,6 +135,9 @@ func (s *deviceScheduler) tryCoalesceLocked(key string, task scheduledTask, task
 	}
 	last := &box.queue[len(box.queue)-1]
 	if last.coalesceCmd != task.coalesceCmd || !udpAddrEqual(last.remote, task.remote) {
+		return false
+	}
+	if s.preserveLocations && task.coalesceCmd == heartbeatExtendedCoalesceCmd && !protocol.SameHeartbeatCoordinates(last.data, task.data) {
 		return false
 	}
 	delta := taskBytes - estimateTaskBytes(last.data)

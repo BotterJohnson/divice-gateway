@@ -50,7 +50,7 @@ go run ./cmd/redisyun
 | `REDISYUN_UDP_ADDR` | `0.0.0.0:7518` | IPv4 主监听。设备上报、回包和中转下行共用它。 |
 | `REDISYUN_WORKERS` | `64` | 共享业务 worker 数；未设置时兼容回落到旧配置 `REDISYUN_SHARDS`。每台设备维护独立串行队列，跨设备并发执行。 |
 | `REDISYUN_MAX_PENDING_BYTES` | `134217728`（128 MiB） | 所有设备等待队列的全局估算内存上限（含任务开销）。达到 60% 触发软水位告警，达到上限时对收包施加背压等待而非直接丢包。 |
-| `REDISYUN_COALESCE_HEARTBEAT` | `true` | 是否合并同设备队尾相邻、同类型（基础/扩展区分）、同来源地址且 CRC/长度正常的 `0902` 心跳，不跨越其他事件。 |
+| `REDISYUN_COALESCE_HEARTBEAT` | `true` | 仅合并同设备队尾相邻、同类、同来源地址且 CRC 和长度正常的 `0902` 心跳。启用定位后，完整扩展心跳还须两段坐标原文相同。 |
 | `REDISYUN_LOG_LEVEL` | `INFO` | 日志阈值，兼容旧键 `LOG_LEVEL`。常用值为 `DEBUG`、`INFO`、`WARN`、`ERROR`。 |
 | `REDISYUN_LOG_DIR` | `internal/redisyun/log` | 按天滚动的日志文件目录，留空则仅输出到标准错误。 |
 | `REDISYUN_LOG_RETENTION_DAYS` | `15` | 日志文件最多保留天数，`0` 表示不自动清理。 |
@@ -66,6 +66,8 @@ go run ./cmd/redisyun
 | 配置项 | 程序默认值 | 用途 |
 | --- | --- | --- |
 | `DEVICE_CALLBACK_URL` | 空 | 可选回调基地址，留空时使用业务原地址。有值时选中的固定域名会使用新基地址和原始转义路径。 |
+| `REDISYUN_LOCATION_URL` | 空 | 为空关闭定位投递。启用时填本站的完整 `/api/device_location/report` 地址，独立于固定回调改写。 |
+| `SZLD_GEO_TOKEN` | 空 | 开启定位时必填，与 PHP 一致，至少 32 字节，建议从环境注入。 |
 | `DEVICE_CALLBACK_HOST` | `cbd.cbdjj.com` | 改写时选用的原域名，可以选 `cbd.cbdjj.com` 或 `gzh.cbdjj.com`。另一个固定域名会被跳过。第三方动态目标维持原地址。 |
 | `REDISYUN_CRITICAL_QUEUE_SIZE` | `2048` | 固定高优通道的等待队列容量。动态 `09C0` 通道队列容量为 `max(64, 此值 / 4)`。 |
 | `REDISYUN_CRITICAL_WORKERS` | `16` | 固定高优通道的 worker 数。动态 `09C0` 通道共享 `max(2, 此值 / 2)` 个 worker。 |
@@ -75,6 +77,8 @@ go run ./cmd/redisyun
 回调按改写后的最终域名分配通道。比如将 CBD 回调指向本机测试接收地址时，该心跳流量会走其他目标共享通道。动态 `09C0` 的同目标配额统计排队中和执行中的任务，配额大小等于动态通道总队列容量。动态回调与固定高优回调隔离，各动态目标之间仍共享 worker。
 
 默认回调连接超时为 5 秒、总请求超时为 8 秒，由代码设置。队列满时拒绝本次入队并写限流日志。分发器发送失败会记录结果，业务层未配置自动重试。正常停机先停止收包，随后排空 UDP 分片，再排空 HTTP 回调。两个阶段共用 10 秒期限，超时后会取消对应工作并等待 worker 退出。
+
+定位回调使用独立的 `redisyun:geo:` 队列和两个投递协程，按同设备接收顺序处理。与交易队列共用超时、轮询、容量、租约和退避参数，各自单独计数限流。队列和业务确认规则见[设备定位](设备定位.md)。
 
 ### 交易回调可靠补投
 
