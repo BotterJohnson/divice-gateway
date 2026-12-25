@@ -1,5 +1,6 @@
 # 忽略本地开发配置和 Go 构建产物。
 /.idea/
+/.openidea/
 .env
 .env.local
 /.vscode/
