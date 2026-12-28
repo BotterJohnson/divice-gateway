@@ -100,8 +100,8 @@ PHP 的 7518 入口加载 `redisreal.php`，由 `Monitor::index` 分派。Go 对
 ### OTA 边界复核
 
 - PHP HEAD 超时 1 秒，Go 默认 2 秒。Go 默认最多 8 个并发、单文件 16 MiB，下载空文件判失败，按设备互斥。工作区实际枚举到 222 个 .bin，最大 786,380 字节，3 个空文件，非空文件中没有长度为 512 整数倍的样本。文件存在不代表当前升级任务引用它。[固件下载](../internal/swooleyun/httpclient/client.go#L145)
-- 块内及整帧均有 CRC，常规块 512 字节，末块补 FF。PHP 累计错误超过 5 次失败。Go 按块计数，状态 1、2 最多重传 5 次，超时最多重传 3 次，每块含首次最多发送 6 次。详见[固件升级](swooleyun-configuration.md#固件升级)。真机 `09C3` 上行应答 `flag` 固定为 `2`（不回显下行 `0`/`1`），Go 校验应答时间和整数状态，不按 `flag` 过滤。 [PHP 应答](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:620) · [Go 应答](../internal/swooleyun/ota/manager.go#L544)
-- PHP 7.1 隔离容器内以本机 HTTP 文件复现原读取循环，512 字节样本读取长度为 `[512,0]`，1024 字节为 `[512,512,0]`。PHP 会把额外空读填成全 FF 末块。Go 直接标记最后一个真实块。HTTP 流何时报告 EOF 与传输分段有关，不能仅按文件大小推断所有线上分块。 [PHP 循环](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:556) · [Go 循环](../internal/swooleyun/ota/manager.go#L393)
+- 块内及整帧均有 CRC，常规块 512 字节，末块补 FF。PHP 累计错误超过 5 次失败。Go 按块计数，状态 1、2 默认最多重传 5 次。中间块超时最多重传 6 次，首末块（含单块固件）超时最多重传 3 次。每块含首次最多发送 7 次。详见[固件升级](swooleyun-configuration.md#固件升级)。`09C3` 应答不回显本片偏移，Go 检查时间和整数状态，不按 `flag` 过滤。 [PHP 应答](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:620) · [Go 应答](../internal/swooleyun/ota/manager.go#L573)
+- PHP 7.1 隔离容器内以本机 HTTP 文件复现原读取循环，512 字节样本读取长度为 `[512,0]`，1024 字节为 `[512,512,0]`。PHP 会把额外空读填成全 FF 末块。Go 直接标记最后一个真实块。HTTP 流何时报告 EOF 与传输分段有关，不能仅按文件大小推断所有线上分块。 [PHP 循环](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:556) · [Go 循环](../internal/swooleyun/ota/manager.go#L415)
 
 ## 验证范围
 

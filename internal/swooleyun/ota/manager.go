@@ -29,9 +29,14 @@ const (
 	chunkSize            = 512
 	defaultPollInterval  = 300 * time.Millisecond
 	defaultMaxRetryWrong = 5
-	maxTimeoutRetries    = 3
-	maxChunkAttempts     = 6
+	maxChunkAttempts     = len(middleChunkWaits)
 )
+
+// 中间包连续超时可用完全部发送次数，首末包混合重传也受同一总上限约束。
+var middleChunkWaits = [...]time.Duration{
+	500 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond,
+	3 * time.Second, 5 * time.Second, 8 * time.Second, 15 * time.Second,
+}
 
 var (
 	// ErrDeviceBusy 表示同一台设备已有正在执行的 OTA 升级任务。
@@ -469,30 +474,30 @@ func downloadFailure(err error) string {
 	return fmt.Sprintf("下载失败 (%T)", err)
 }
 
-// chunkWait 按超时重传次数选档，错误应答不会改变等待档位，单包优先采用末包时间。
+// chunkWaits 返回含首次发送的等待档位，单包按末包处理，档位耗尽后不再超时重传。
+func chunkWaits(first, last bool) []time.Duration {
+	if !first && !last {
+		return middleChunkWaits[:]
+	}
+	initial := 15 * time.Second
+	if last {
+		initial = 30 * time.Second
+	}
+	return []time.Duration{initial, 5 * time.Second, 8 * time.Second, 15 * time.Second}
+}
+
+// chunkWait 按超时次数选档，固定时长只覆盖等待时间，不改变可重传次数。
 func (cfg Config) chunkWait(first, last bool, timeouts int) time.Duration {
 	if cfg.ChunkTimeout > 0 {
 		return cfg.ChunkTimeout
 	}
-	switch timeouts {
-	case 1:
-		return 5 * time.Second
-	case 2:
-		return 8 * time.Second
-	case 3:
-		return 15 * time.Second
-	}
-	if last {
-		return 30 * time.Second
-	}
-	if first {
-		return 15 * time.Second
-	}
-	return 3 * time.Second
+	return chunkWaits(first, last)[timeouts]
 }
 
-// sendAndWaitChunk 复用已构建的原帧，每次重新取地址，单包独立限制超时、错误和总发送次数。
+// sendAndWaitChunk 每次重新取地址并复用原帧，错误应答不换档，两类重传共用单包发送上限。
 func (m *Manager) sendAndWaitChunk(ctx context.Context, macno string, frame []byte, stats *transferStats, events *ackEvents, logger *slog.Logger) (int, error) {
+	first, last := stats.confirmed == 0, stats.confirmed+1 == stats.total
+	maxTimeoutRetries := len(chunkWaits(first, last)) - 1
 	var timeouts, wrong int
 	key := macno + ":update"
 	reason := "initial"
@@ -524,7 +529,7 @@ func (m *Manager) sendAndWaitChunk(ctx context.Context, macno string, frame []by
 				stats.timeoutRetries++
 			}
 		}
-		timeout := m.cfg.chunkWait(stats.confirmed == 0, stats.confirmed+1 == stats.total, timeouts)
+		timeout := m.cfg.chunkWait(first, last, timeouts)
 		logger.InfoContext(ctx, "ota.chunk_sent", "timeout", timeout, "attempt", attempt, "reason", reason, "frame_bytes", len(frame))
 		status, acked, err := m.waitAck(ctx, key, sent.Unix(), timeout, events)
 		if err != nil {
