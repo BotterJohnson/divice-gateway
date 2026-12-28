@@ -42,6 +42,37 @@ go run ./cmd/swooleyun
 
 同机部署独立的 Go 进程时，在 `redisyun` 和 `swooleyun` 两端都配置 `DEVICE_RELAY_HOST=127.0.0.1`、`DEVICE_RELAY_PORT=7519`，并在 `redisyun` 配置 `DEVICE_RELAY_BIND=127.0.0.1`。启动 `redisyun` 后再启动 `swooleyun`。下行从 `swooleyun` 进入本机 `127.0.0.1:7519`，由 `redisyun` 用原来的 `7518` socket 发往设备，设备回包仍由该 socket 接收。防火墙维持原来的四个对外端口。独立部署且直连源地址可供设备通信时，可留空 `DEVICE_RELAY_HOST`，由 `swooleyun` 直接绑定其部署环境中的 `7518`。 [Go redisyun 转发](../internal/redisyun/udp/relay.go#L51)
 
+## 定位 2.0 下发（默认开启）
+
+只接受 `POST /api/shouhuojictl/amap2`。PHP 在 `X-Location-Command-Token` 中发送独立令牌，使用 `application/json`，不传查询参数。请求体上限 4 KiB。三个字段均为字符串，示例见[设备定位 2.0 协议](设备定位2.0协议.md)。旧 `amap` 和 `09C8` 的处理不变。
+
+| 配置项 | 默认值 | 要求 |
+| --- | --- | --- |
+| `SWOOLEYUN_GEO2_ENABLE` | `1` | 未设置或留空时开启。设为 `0` 可关闭，其他非空非 `1` 的值也会关闭 |
+| `SZLD_GEO2_COMMAND_TOKEN` | 空 | 与 PHP 下发端一致，和回调令牌分开保管。留空时 `amap2` 返回 503，旧控制接口仍可用 |
+
+网关忽略旧机号和硬件版本名单。机号仍须为 16 位大写十六进制，保留前导零。下发只使用[收包服务](redisyun-configuration.md#定位-20-收包和回调)记录的有效心跳，要求地址类型为 `0x06`、收包不足 60 秒、目标为合法 IPv4 和 UDP 端口。旧 `:COM` 记录不能代替心跳。不支持 `09CC` 的老设备若未应答，按正常超时处理。
+
+下发前检查设备升级状态和 OTA 管理器的占用标记。设备忙时返回 409。
+
+下发依赖 UDP 中继，默认走 `127.0.0.1:7519`。专用日志按北京时间写入 `SWOOLEYUN_LOG_DIR/geo2/`，沿用 `SWOOLEYUN_LOG_RETENTION_DAYS`，限制目录及文件访问权限。中继未启用或专用日志初始化失败时，仅关闭新下发功能。
+
+HTTP 200 且 `code=1` 时，`data.request_id` 对应原请求。`accepted` 表示中继发送成功，`duplicate` 只表示同机同号已有登记。请求过期、端点和升级占用检查在请求去重之前执行。
+
+请求号按机号登记 24 小时，登记时设置同机 60 秒冷却。发送失败或发送前超时会尝试撤销登记。跨机复用请求号返回 409。
+
+收包上限取 `expires_us` 和登记后 15 秒的较早者。待投数据进入收包进程的内存队列，重试截止时间按实际收包时间加 120 秒计算。详见[收包与回调](redisyun-configuration.md#定位-20-收包和回调)。
+
+| HTTP | 失败原因（`code=0`，详见 `msg`） |
+| --- | --- |
+| 403 / 405 | 鉴权失败 / 方法错误 |
+| 404 / 410 | 设备离线 / 请求已过期 |
+| 409 | 同机忙或请求号跨机复用 |
+| 413 / 415 / 422 | 请求体过大 / 内容类型错误 / 参数、地址类型或端点不符合要求 |
+| 503 | 未启用、缺少下发令牌、存储不可用或中继发送失败 |
+
+配置变更需由运维更新生效环境并重启 `swooleyun`。暂停时将开关设回 `0`，保留收包和回调处理在途请求。此功能复用原 Redis 和 UDP 中继，不新增进程。
+
 ## 已迁移业务接口
 
 均同时支持 `GET`/`POST`、大小写不敏感路径以及 `.html` / `/index.html` 等 EasySwoole 历史后缀：

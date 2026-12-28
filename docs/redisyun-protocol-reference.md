@@ -1,5 +1,7 @@
 # RedisYun 协议指令与字段映射手册
 
+见[设备定位 2.0 协议](设备定位2.0协议.md)，含下发、回调及四组 09CC 校验向量。
+
 本文档是 `internal/redisyun` 设备 UDP 协议的速查手册：帧结构、字段偏移、指令分派、Redis 键与回调目标，全部以 Go 源码为准。
 
 行为差异与 PHP 兼容性取舍见 [RedisYun PHP 兼容性差异](redisyun-php-compat.md)，部署与配置见 [RedisYun 配置与维护手册](redisyun-configuration.md)。
@@ -57,7 +59,7 @@
 - **声明长度**：`DeclaredLen` 从指令码开始数，包含指令 2 字节，不含声明长度自身与 CRC。短包设备常把 `00 1C`（28 = 指令 2 + 数据 26）写全，但实际数据域被截断，此时 `LenMatch=false`。
 - **指令码**：`CmdHigh`/`CmdLow` 组合成 4 位大写十六进制文本 `CmdHex`（如 `09C1`）。`CmdHigh == 0x09` 表示设备主动上报，其余为设备对平台下发指令的应答（[handler.go:132-136](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L132-L136)）。
 - **CRC16**：初值 `0xA1EC`、多项式 `0x1021`、MSB-first、输入输出均不反转、无最终异或，结果以大端 2 字节附在帧尾（[crc.go:6-55](file:///D:/go-project/gateway-szld/internal/redisyun/protocol/crc.go#L6-L55)）。与常见 CRC-16/CCITT-FALSE 的唯一差别是初值（`0xA1EC` 而非 `0xFFFF`），直接用现成 CCITT-FALSE 实现校验会全部不符。
-- **校验不阻断**：CRC 不符或长度不符只计入 `CRCMismatches` / `LenMismatches` 指标与限流日志，报文仍照常走业务处理（[handler.go:91-109](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L91-L109)）。
+- **旧协议校验通常不阻断**（`09CC` 必须通过长度和 CRC16 校验）。旧包长度或 CRC 不符时，[处理器](../internal/redisyun/handler/handler.go)照常处理，并计入 `LenMismatches` / `CRCMismatches` 指标与限流日志；经过校验的 `09CC` 帧由 `handler.go` 直接分派，不写 `:COM`、不回 ACK。
 
 ### 1.5 服务端应答帧结构
 
@@ -156,7 +158,7 @@ JSON 列表示写入 Redis 与回调表单时的形态；"协议位置"中的 `+
 
 ## 三、全部指令总览映射表
 
-所有可解析设备帧在分派前都会先写 DB 0 的 `<macno>:COM`（`{"ip","port","lastbeat"}`），见 [handler.go:123-129](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L123-L129)。下表"Redis 键"列不再重复该键；DB 12 只读、从不写入。
+普通旧协议帧解析成功且 `remote != nil` 时，[处理器](../internal/redisyun/handler/handler.go)在分派前刷新 DB 0 的 `<macno>:COM`（`{"ip","port","lastbeat"}`）。无论定位 2.0 开关是否开启，经过校验的 `09CC` 帧都由 `handler.go` 直接分派，不刷新 `:COM`，也不回 ACK。下表省略旧协议帧的公共写入。DB 12 只读。
 
 | 指令码 | 名称 / 含义 | UDP 应答 | Redis 读写（DB） | 异步 HTTP 回调（通道） | Go 处理函数 |
 |---|---|---|---|---|---|
@@ -174,10 +176,11 @@ JSON 列表示写入 Redis 与回调表单时的形态；"协议位置"中的 `+
 | `09C6`（智能床） | 模式上报（智能床布局） | 无 | 同上 | `.../type/mode_bed`（`LaneCritical`） | 同上 |
 | `09C8` | 高德定位应答 | 无 | 写 `<macno>:09C8`（DB 0，`{"ctime","data"}`） | 启用后与 `0902` 共用[有效位置回调](设备定位.md) | [handleAmap](../internal/redisyun/handler/handler.go) |
 | `09CB` | 处方频率表应答 | 无 | 写 `<macno>:09CB`（DB 0，`{"ctime","data"}`） | 无 | [handlePrescriptionReply](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L451-L466) |
+| `09CC` | [设备定位 2.0 采集应答](设备定位2.0协议.md) | 无 | 不刷新 `<macno>:COM` | 仅在定位 2.0 启用、报文通过严格校验且机号、来源端点和收包窗口均与下发任务匹配时，进入专用回调队列（`POST /api/device_location/collect`） | [handleGeo2](../internal/redisyun/handler/geo2.go) |
 | `088A` | 电源 / 时长上报应答 | 无 | 写 `<macno>:088A`（DB 0，`{"ctime","data"}`） | 无 | [handleDeviceResponse](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L470-L495) |
 | `0084` / `0004` | 设备上报当前服务器地址与端口 | 无 | 写 `<macno>:0084` 或 `<macno>:0004`（DB 0） | 无（仅 `device.server_info` INFO 日志） | 同上 |
 | 其他非 `09` 指令 | 设备对下发指令的通用应答 | 无 | 写 `<macno>:<CmdHex>`（DB 0） | 无 | 同上 |
-| 其他 `09` 低位（除 `0901`/`0902`/`09C0`/`09C1`/`09C2`/`09C3`/`09C6`/`09C8`/`09CB`） | 未定义的主动上报 | 无 | 不写业务键（仅刷新 `<macno>:COM`） | 无 | [handleActiveCmd 默认分支](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L166-L168) |
+| 其他 `09` 低位（除 `0901`/`0902`/`09C0`/`09C1`/`09C2`/`09C3`/`09C6`/`09C8`/`09CB`/`09CC`） | 未定义的主动上报 | 无 | 不写业务键 | 无 | [handleActiveCmd 默认分支](../internal/redisyun/handler/handler.go#L218-L220) |
 | 非设备帧 | 前导不匹配或长度 ≤ 10 | 默认无；`REDISYUN_ECHO_UNKNOWN=true` 时回 `Received:<原文>` | 无 | 无 | [HandlePacket 首段](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L66-L79) |
 
 固定回调地址常量集中在 [handler.go:19-33](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L19-L33)，主机只有 `cbd.cbdjj.com` 与 `gzh.cbdjj.com` 两个。通道选择见 [dispatcher.go:47-55](file:///D:/go-project/gateway-szld/internal/redisyun/callback/dispatcher.go#L47-L55)：`LaneCritical` 走固定高优队列（动态目标另走 `dynamicCh`），`LaneHeartbeat` 走按 Host 隔离的心跳队列。
@@ -531,4 +534,4 @@ DB 12 的设备状态键为 `REDISYUN_DEVICE_PREFIX`（默认 `gdnjzncdxt_`）+ 
 - 长度对照：完整登录包 66B，无 CCID 短包 46B；心跳类报文短于 83B、床心跳短于 106B 时只有告警，字段按零值兜底。
 - `mtype` 决定后续解析分支：登录丢帧或 `<macno>_mtype` 过期，心跳与模式会退回普通设备布局，出现字段"错位"或大量零值。
 - `rtype` / `prescription_no` 等按无符号解读，`2147483669`（`0x80000015`）与 `246`、`250` 都属正常取值，不是溢出错误。
-- CRC 与声明长度不符只影响指标，不影响落库；若业务数据缺失，先查 `:COM` 是否刷新，以及 `CmdHex` 是否落在第三章的已实现指令清单内。
+- CRC16 或声明长度不符时，旧协议业务通常仍会处理，定位数据保存和 `09CC` 入队则必须通过校验。排查 `09CC` 时核对内外长度、CRC16 和下发任务匹配情况，不能用 `:COM` 判断是否收到回包。

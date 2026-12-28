@@ -50,7 +50,7 @@ go run ./cmd/redisyun
 | `REDISYUN_UDP_ADDR` | `0.0.0.0:7518` | IPv4 主监听。设备上报、回包和中转下行共用它。 |
 | `REDISYUN_WORKERS` | `64` | 共享业务 worker 数；未设置时兼容回落到旧配置 `REDISYUN_SHARDS`。每台设备维护独立串行队列，跨设备并发执行。 |
 | `REDISYUN_MAX_PENDING_BYTES` | `134217728`（128 MiB） | 所有设备等待队列的全局估算内存上限（含任务开销）。达到 60% 触发软水位告警，达到上限时对收包施加背压等待而非直接丢包。 |
-| `REDISYUN_COALESCE_HEARTBEAT` | `true` | 仅合并同设备队尾相邻、同类、同来源地址且 CRC 和长度正常的 `0902` 心跳。启用定位后，完整扩展心跳还须两段坐标原文相同。 |
+| `REDISYUN_COALESCE_HEARTBEAT` | `true` | 仅合并同设备队尾相邻、同类、同来源地址且 CRC 和长度正常的 `0902` 心跳。启用旧坐标采集后，完整扩展心跳还须两段坐标原文相同。 |
 | `REDISYUN_LOG_LEVEL` | `INFO` | 日志阈值，兼容旧键 `LOG_LEVEL`。常用值为 `DEBUG`、`INFO`、`WARN`、`ERROR`。 |
 | `REDISYUN_LOG_DIR` | `internal/redisyun/log` | 按天滚动的日志文件目录，留空则仅输出到标准错误。 |
 | `REDISYUN_LOG_RETENTION_DAYS` | `15` | 日志文件最多保留天数，`0` 表示不自动清理。 |
@@ -66,8 +66,9 @@ go run ./cmd/redisyun
 | 配置项 | 程序默认值 | 用途 |
 | --- | --- | --- |
 | `DEVICE_CALLBACK_URL` | 空 | 可选回调基地址，留空时使用业务原地址。有值时选中的固定域名会使用新基地址和原始转义路径。 |
-| `REDISYUN_LOCATION_URL` | 空 | 为空关闭定位投递。启用时填本站的完整 `/api/device_location/report` 地址，独立于固定回调改写。 |
-| `SZLD_GEO_TOKEN` | 空 | 开启定位时必填，与 PHP 一致，至少 32 字节，建议从环境注入。 |
+| `REDISYUN_LOCATION_URL` | 空 | 为空关闭旧坐标采集和补投。启用时填本站的完整 `/api/device_location/report` 地址，独立于固定回调改写。 |
+| `SZLD_GEO_TOKEN` | 空 | 旧 report 令牌，与 PHP 一致，至少 32 字节，建议从环境注入。 |
+| `REDISYUN_LEGACY_GEO_CAPTURE` | `1` | 设为 `0` 只停止从 `0902`、`09C8` 新增旧坐标。保留旧地址和令牌即可继续补投。 |
 | `DEVICE_CALLBACK_HOST` | `cbd.cbdjj.com` | 改写时选用的原域名，可以选 `cbd.cbdjj.com` 或 `gzh.cbdjj.com`。另一个固定域名会被跳过。第三方动态目标维持原地址。 |
 | `REDISYUN_CRITICAL_QUEUE_SIZE` | `2048` | 固定高优通道的等待队列容量。动态 `09C0` 通道队列容量为 `max(64, 此值 / 4)`。 |
 | `REDISYUN_CRITICAL_WORKERS` | `16` | 固定高优通道的 worker 数。动态 `09C0` 通道共享 `max(2, 此值 / 2)` 个 worker。 |
@@ -78,7 +79,24 @@ go run ./cmd/redisyun
 
 默认回调连接超时为 5 秒、总请求超时为 8 秒，由代码设置。队列满时拒绝本次入队并写限流日志。分发器发送失败会记录结果，业务层未配置自动重试。正常停机先停止收包，随后排空 UDP 分片，再排空 HTTP 回调。两个阶段共用 10 秒期限，超时后会取消对应工作并等待 worker 退出。
 
-定位回调使用独立的 `redisyun:geo:` 队列和两个投递协程，按同设备接收顺序处理。与交易队列共用超时、轮询、容量、租约和退避参数，各自单独计数限流。队列和业务确认规则见[设备定位](设备定位.md)。
+旧定位回调使用独立的 `redisyun:geo:` 队列和两个投递协程，按同设备接收顺序处理。与交易队列共用超时、轮询、容量、租约和退避参数，各自单独计数限流。停采保留原手动命令、心跳应答、在线判定、OTA 和 `:COM`、`:jump`、`:09C8`。队列和业务确认规则见[设备定位](设备定位.md)。
+
+### 定位 2.0 收包和回调
+
+| 配置项 | 程序默认值 | 用途 |
+| --- | --- | --- |
+| `REDISYUN_GEO2_URL` | 空 | 留空关闭快照、心跳时间扩展和 09CC 回调。填写本站完整 `/api/device_location/collect` 地址后启用。仅允许 HTTPS 或本机回环 HTTP，禁止附加查询参数、片段和用户信息。 |
+| `SZLD_GEO2_CALLBACK_TOKEN` | 空 | 启用时必填，至少 32 字节，不得有控制字符或首尾空白。与 PHP collect 一致，独立于旧令牌和下发令牌。 |
+| `REDISYUN_GEO2_PAYLOAD_KEY` | 空 | 仅兼容读取旧配置，当前内存队列不使用此密钥。旧 `.env.example` 中的必填提示已过时。 |
+| `SZLD_GEO2_LOG_DIR` | `REDISYUN_LOG_DIR/geo2` | 北京时间按天写入私有业务目录，沿用 `REDISYUN_LOG_RETENTION_DAYS`。普通日志目录为空时须显式指定专用目录。 |
+
+接收端和[下发端](swooleyun-configuration.md)应使用同一个主 Redis 库。下发开关默认开启，无需配置机号和硬件版本名单。收包端仍需配置回调地址、令牌和可写的私有日志目录，才能记录定位心跳。
+
+收到类型为 `0x06`、校验通过且正文完整的扩展心跳后，网关先按收包时间保存最多 60 秒的端点快照，再向 CBD 的 `beat`、`beat_matt`、`beat_bed` 表单附加 `usage_received_us`。GZH 和旧心跳缓存保持原样。无有效收包时间或快照写入失败时保留旧回调。
+
+`09CC` 不回显、不发 ACK、不更新 `:COM`。校验和认领规则见[设备定位 2.0 协议](设备定位2.0协议.md)。Redis 保存心跳和等待状态。回调正文进入进程内队列（2048 个缓冲位、4 个投递协程），满队列时已认领的回包可能丢失。重启不会恢复待投正文。停用时先停下发，确认在途任务结清后再清空 `REDISYUN_GEO2_URL` 并重启收包服务。
+
+专用日志含网络标识与校验通过的报文，请限制目录访问权限。凭证和含鉴权参数的原文会被排除。普通 DEBUG 日志不打印 09CC 原包。启用时若配置校验或日志初始化失败，收包服务会拒绝启动，须修正配置或清空新地址后再启动。
 
 ### 交易回调可靠补投
 
