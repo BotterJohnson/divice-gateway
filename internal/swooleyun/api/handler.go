@@ -615,7 +615,7 @@ func (h *Handler) Amap(c *gin.Context) {
 	writeJSON(c, 1, "", "发送成功")
 }
 
-// CheckUpgrade 处理升级查询指令（0x09C2），最长等待 20 秒。
+// CheckUpgrade 处理升级查询指令（0x09C2），同机 OTA 占用期间拒绝查询，否则最长等待 20 秒。
 func (h *Handler) CheckUpgrade(c *gin.Context) {
 	ctx := c.Request.Context()
 	p := ParseRequestParams(c)
@@ -628,6 +628,13 @@ func (h *Handler) CheckUpgrade(c *gin.Context) {
 	if macno == "" {
 		// COMPAT: 修复 PHP ShouhuojiCtl.php:458-460 写错变量名 $ret 而非 $returndata 的缺陷。
 		writeJSON(c, 0, "", "缺少参数")
+		return
+	}
+
+	// 升级入口保留机号大小写，统一用大写检查席位，Redis 键仍使用原机号。
+	otaMac := strings.ToUpper(macno)
+	if h.otaMgr.Geo2InFlight(otaMac) {
+		writeJSON(c, 0, "", "设备升级中")
 		return
 	}
 
@@ -658,6 +665,11 @@ func (h *Handler) CheckUpgrade(c *gin.Context) {
 	ackKey := macno + ":check_update"
 	if err := h.store.Delete(ctx, ackKey); err != nil {
 		h.logs.LimitedContext(ctx, slog.LevelError, "ack.clear_failed", "macno", macno, "ack_key", ackKey, "error", err)
+	}
+	// Redis 访问期间可能新预留席位，发送前复查，不持锁等待网络或应答。
+	if h.otaMgr.Geo2InFlight(otaMac) {
+		writeJSON(c, 0, "", "设备升级中")
+		return
 	}
 	sendTime := time.Now().Unix()
 

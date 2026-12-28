@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,13 +22,15 @@ import (
 	"gateway-szld/internal/swooleyun/udp"
 
 	"github.com/panjf2000/ants/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
 	chunkSize            = 512
-	defaultChunkTimeout  = 15 * time.Second
 	defaultPollInterval  = 300 * time.Millisecond
 	defaultMaxRetryWrong = 5
+	maxTimeoutRetries    = 3
+	maxChunkAttempts     = 6
 )
 
 var (
@@ -92,9 +93,6 @@ type Manager struct {
 func NewManager(cfg Config, st *store.Store, sender *udp.Sender, httpCli *httpclient.Client, logger *slog.Logger) (*Manager, error) {
 	if cfg.MaxWorkers <= 0 {
 		cfg.MaxWorkers = 8
-	}
-	if cfg.ChunkTimeout <= 0 {
-		cfg.ChunkTimeout = defaultChunkTimeout
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
@@ -290,20 +288,43 @@ func (m *Manager) Close(ctx context.Context) error {
 	return err
 }
 
+// transferStats 只由单个升级协程累计，重传数按实际发出的数据包统计。
+type transferStats struct {
+	total, confirmed, attempts, retries, timeoutRetries, offset int
+}
+
+// runTask 按设备串行升级，先释放状态与席位，再通知业务方。
 func (m *Manager) runTask(task Task, releaseSlot func()) {
 	ctx := logutil.WithTraceID(m.baseCtx, task.TraceID)
 	callbackURL := task.CallbackURL
+	started := time.Now()
+	var stats transferStats
+	// 只记录线上帧实际使用的末四位版本号，避免将未校验的输入原样写入日志。
+	version := strings.TrimSpace(task.Version)
+	if len(version) > 4 {
+		version = version[len(version)-4:]
+	}
+	logger := m.logger.With("macno", task.MacNo, "task_id", task.TaskID, "version", version)
 
 	var cleaned, notified bool
+	var sub *redis.PubSub
+	// 关停时仍用独立上下文清理状态，避免影响下一次升级。
 	cleanup := func() {
 		if cleaned || m.store == nil {
 			return
 		}
 		cleaned = true
+		// 先关闭本任务订阅，再清理状态、释放席位并回调，异常退出也走此处。
+		if sub != nil {
+			if err := sub.Close(); err != nil {
+				logger.WarnContext(ctx, "ota.unsubscribe_failed", "error_type", fmt.Sprintf("%T", err))
+			}
+		}
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = m.store.Delete(cleanCtx, task.MacNo+":upgrade", task.MacNo+":upgrade_speed")
 	}
+	// 回调只发一次，沿用历史表单字段。
 	notify := func(code int, msg string) {
 		if notified || callbackURL == "" || m.httpCli == nil {
 			return
@@ -321,20 +342,26 @@ func (m *Manager) runTask(task Task, releaseSlot func()) {
 		defer cancel()
 		status, err := m.httpCli.PostForm(cbCtx, callbackURL, form.Encode())
 		if err != nil {
-			m.logger.WarnContext(ctx, "ota.callback_failed", "macno", task.MacNo, "task_id", task.TaskID, "url", callbackURL, "error", err)
+			logger.WarnContext(ctx, "ota.callback_failed", "error_type", fmt.Sprintf("%T", err))
 		} else {
 			m.logger.InfoContext(ctx, "ota.callback_sent", "macno", task.MacNo, "task_id", task.TaskID, "code", code, "http_status", status)
 		}
 	}
+	// 在回调之前记录传输耗时，避免把业务回调延迟算进设备升级时间。
 	finish := func(code int, msg string) {
+		logger.InfoContext(ctx, "ota.task_finished", "code", code, "chunks", stats.total,
+			"confirmed", stats.confirmed, "offset", stats.offset, "attempts", stats.attempts,
+			"retries", stats.retries, "timeout_retries", stats.timeoutRetries,
+			"wrong_retries", stats.retries-stats.timeoutRetries, "elapsed", time.Since(started))
 		// 先清理 Redis 升级状态再释放设备席位，避免回调触发的新任务状态被旧任务误删或撞锁。
 		cleanup()
 		releaseSlot()
 		notify(code, msg)
 	}
+	// 异常路径仍保证收尾与失败通知，避免输出带地址的 panic 值。
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			m.logger.ErrorContext(ctx, "ota.task_panic", "macno", task.MacNo, "task_id", task.TaskID, "panic", recovered)
+			m.logger.ErrorContext(ctx, "ota.task_panic", "macno", task.MacNo, "task_id", task.TaskID, "panic_type", fmt.Sprintf("%T", recovered))
 			finish(0, "升级失败")
 			return
 		}
@@ -342,7 +369,11 @@ func (m *Manager) runTask(task Task, releaseSlot func()) {
 		releaseSlot()
 	}()
 
-	_ = m.store.Delete(ctx, task.MacNo+":upgrade")
+	if err := m.store.Delete(ctx, task.MacNo+":upgrade", task.MacNo+":upgrade_speed"); err != nil {
+		logger.WarnContext(ctx, "ota.reset_failed", "error", err)
+		finish(0, "升级失败")
+		return
+	}
 	if callbackURL != "" {
 		_ = m.store.Delete(ctx, "upgrade_"+task.MacNo)
 		_ = m.store.SetJSON(ctx, "upgrade_"+task.MacNo, map[string]string{"url": callbackURL})
@@ -356,118 +387,244 @@ func (m *Manager) runTask(task Task, releaseSlot func()) {
 
 	fwBytes, err := m.httpCli.DownloadFirmware(ctx, task.FileURL)
 	if err != nil {
-		m.logger.WarnContext(ctx, "ota.download_failed", "macno", task.MacNo, "task_id", task.TaskID, "url", task.FileURL, "error", err)
+		logger.WarnContext(ctx, "ota.download_failed", "reason", downloadFailure(err))
 		finish(0, "升级失败")
 		return
 	}
 
+	// 每次升级仅订阅一次，首包前完成确认。订阅异常仍可由原有轮询读取应答。
+	var events ackEvents
+	sub, err = m.store.SubscribeOTAUpdate(ctx, task.MacNo)
+	if err != nil {
+		logger.WarnContext(ctx, "ota.poll_fallback", "error_type", fmt.Sprintf("%T", err))
+	} else {
+		events.updates = sub.Channel()
+	}
 	_ = m.store.SetJSON(ctx, task.MacNo+":upgrade", map[string]int{"status": 1})
 
 	// COMPAT: 对齐 PHP 512 字节分块；当固件恰为 512 整数倍时，Go 将最后一个真实块标 flag=1，
 	// FIXME: 原 PHP while(!feof($fp)) 对整 512B 倍数固件会多读出一个空块并用 0xFF 填充后标 flag=1，
 	// 需用 512 整数倍真机固件实测确认设备端是否依赖额外全 0xFF 尾块。
-	totalChunks := (len(fwBytes) + chunkSize - 1) / chunkSize
-	wrong := 0
-
-	for i := 0; i < totalChunks; i++ {
-		if ctx.Err() != nil {
-			m.logger.WarnContext(ctx, "ota.cancelled", "macno", task.MacNo, "task_id", task.TaskID, "chunk", i, "total", totalChunks)
-			finish(0, "升级失败")
-			return
-		}
-
+	logger = logger.With("fw_bytes", len(fwBytes))
+	stats.total = (len(fwBytes) + chunkSize - 1) / chunkSize
+	for i := 0; i < stats.total; i++ {
 		start := i * chunkSize
-		end := start + chunkSize
-		if end > len(fwBytes) {
-			end = len(fwBytes)
-		}
+		stats.offset = start
+		end := min(start+chunkSize, len(fwBytes))
 		flag := uint8(0)
-		if i+1 == totalChunks {
+		if i+1 == stats.total {
 			flag = 1
 		}
-
-		res := m.sendAndWaitChunk(ctx, task.MacNo, flag, uint32(start), fwBytes[start:end], task.Version)
-		speed := fmt.Sprintf("%d%%", int(math.Ceil(float64(i+1)/float64(totalChunks)*100)))
-		_ = m.store.SetString(ctx, task.MacNo+":upgrade_speed", speed)
-		m.logger.DebugContext(ctx, "ota.chunk_result", "macno", task.MacNo, "task_id", task.TaskID, "chunk", i, "total", totalChunks, "status", res, "speed", speed)
-
-		switch res {
-		case 0:
-			// 本块成功，继续下一块
-		case 1, 2:
-			wrong++
-			if wrong > m.cfg.MaxWrong {
-				m.logger.WarnContext(ctx, "ota.max_retry_exceeded", "macno", task.MacNo, "task_id", task.TaskID, "wrong", wrong)
-				finish(0, "升级失败")
-				return
-			}
-			i-- // 重发当前块
-		default:
-			m.logger.WarnContext(ctx, "ota.chunk_failed", "macno", task.MacNo, "task_id", task.TaskID, "chunk", i, "status", res)
+		blockLog := logger.With("chunk", i+1, "total", stats.total, "offset", start, "chunk_bytes", end-start)
+		frame, err := protocol.BuildUpgradeChunkFrame(task.MacNo, flag, task.Version, uint32(start), fwBytes[start:end])
+		if err != nil {
+			blockLog.WarnContext(ctx, "ota.build_frame_failed", "error_type", fmt.Sprintf("%T", err))
 			finish(0, "升级失败")
 			return
 		}
+		attempts, err := m.sendAndWaitChunk(ctx, task.MacNo, frame, &stats, &events, blockLog)
+		if err != nil {
+			blockLog.WarnContext(ctx, "ota.chunk_failed", "attempt", attempts, "error", err)
+			finish(0, "升级失败")
+			return
+		}
+		stats.confirmed++
+		speed := fmt.Sprintf("%d%%", stats.confirmed*100/stats.total)
+		if err := m.store.SetString(ctx, task.MacNo+":upgrade_speed", speed); err != nil {
+			blockLog.WarnContext(ctx, "ota.progress_failed", "error", err)
+		}
+		blockLog.DebugContext(ctx, "ota.chunk_result", "status", 0, "speed", speed)
+		// 09C3 应答无偏移量。重传成功后留出一轮静默时间，下一块发送前再清除迟到的重复应答。
+		if attempts > 1 && flag == 0 {
+			select {
+			case <-ctx.Done():
+				blockLog.WarnContext(ctx, "ota.cancelled", "error", ctx.Err())
+				finish(0, "升级失败")
+				return
+			case <-time.After(m.cfg.PollInterval):
+			}
+		}
 	}
-
-	m.logger.InfoContext(ctx, "ota.succeeded", "macno", task.MacNo, "task_id", task.TaskID, "chunks", totalChunks)
+	logger.InfoContext(ctx, "ota.succeeded", "chunks", stats.total)
 	finish(1, "升级成功")
 }
 
-func (m *Manager) sendAndWaitChunk(ctx context.Context, macno string, flag uint8, offset uint32, chunk []byte, version string) int {
-	frame, err := protocol.BuildUpgradeChunkFrame(macno, flag, version, offset, chunk)
-	if err != nil {
-		m.logger.WarnContext(ctx, "ota.build_frame_failed", "macno", macno, "offset", offset, "error", err)
-		return -1
+// downloadFailure 仅保留下载器自身生成的状态和大小错误，网络错误不得输出含签名的目标 URL。
+func downloadFailure(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "任务取消"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "下载超时"
+	case strings.HasPrefix(err.Error(), "下载固件失败: HTTP "), strings.HasPrefix(err.Error(), "固件体积超过上限 "), err.Error() == "固件文件内容为空":
+		return err.Error()
 	}
-
-	info, found, err := m.store.GetDeviceInfo(ctx, macno)
-	if err != nil || !found {
-		m.logger.WarnContext(ctx, "ota.device_not_found", "macno", macno, "error", err)
-		return -1
+	var network *url.Error
+	if errors.As(err, &network) {
+		if network.Timeout() {
+			return "下载超时"
+		}
+		return fmt.Sprintf("请求失败 (%T)", network.Err)
 	}
+	return fmt.Sprintf("下载失败 (%T)", err)
+}
 
-	sendTime := time.Now().Unix()
-	_ = m.store.Delete(ctx, macno+":update")
-	if err := m.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		m.logger.ErrorContext(ctx, "ota.send_failed", "macno", macno, "offset", offset, "error", err)
-		return -1
+// chunkWait 按超时重传次数选档，错误应答不会改变等待档位，单包优先采用末包时间。
+func (cfg Config) chunkWait(first, last bool, timeouts int) time.Duration {
+	if cfg.ChunkTimeout > 0 {
+		return cfg.ChunkTimeout
 	}
+	switch timeouts {
+	case 1:
+		return 5 * time.Second
+	case 2:
+		return 8 * time.Second
+	case 3:
+		return 15 * time.Second
+	}
+	if last {
+		return 30 * time.Second
+	}
+	if first {
+		return 15 * time.Second
+	}
+	return 3 * time.Second
+}
 
-	deadline := time.NewTimer(m.cfg.ChunkTimeout)
+// sendAndWaitChunk 复用已构建的原帧，每次重新取地址，单包独立限制超时、错误和总发送次数。
+func (m *Manager) sendAndWaitChunk(ctx context.Context, macno string, frame []byte, stats *transferStats, events *ackEvents, logger *slog.Logger) (int, error) {
+	var timeouts, wrong int
+	key := macno + ":update"
+	reason := "initial"
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return attempt - 1, err
+		}
+		info, found, err := m.store.GetDeviceInfo(ctx, macno)
+		if err != nil {
+			return attempt - 1, fmt.Errorf("读取设备地址失败: %w", err)
+		}
+		if !found {
+			return attempt - 1, errors.New("设备地址不存在")
+		}
+		if err := m.store.Delete(ctx, key); err != nil {
+			return attempt - 1, fmt.Errorf("清除旧应答失败: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return attempt - 1, err
+		}
+		sent := time.Now()
+		if err := m.sender.SendDevice(info.IP, info.Port, frame); err != nil {
+			return attempt, fmt.Errorf("发送失败: %w", err)
+		}
+		stats.attempts++
+		if attempt > 1 {
+			stats.retries++
+			if reason == "timeout" {
+				stats.timeoutRetries++
+			}
+		}
+		timeout := m.cfg.chunkWait(stats.confirmed == 0, stats.confirmed+1 == stats.total, timeouts)
+		logger.InfoContext(ctx, "ota.chunk_sent", "timeout", timeout, "attempt", attempt, "reason", reason, "frame_bytes", len(frame))
+		status, acked, err := m.waitAck(ctx, key, sent.Unix(), timeout, events)
+		if err != nil {
+			return attempt, err
+		}
+		if !acked {
+			logger.WarnContext(ctx, "ota.chunk_timeout", "attempt", attempt, "elapsed", time.Since(sent))
+			if timeouts >= maxTimeoutRetries {
+				return attempt, errors.New("超时重传次数已耗尽")
+			}
+			timeouts++
+			reason = "timeout"
+		} else {
+			logger.InfoContext(ctx, "ota.chunk_ack", "attempt", attempt, "elapsed", time.Since(sent), "status", status, "source", events.source)
+			switch status {
+			case 0:
+				return attempt, nil
+			case 1, 2:
+				if wrong >= m.cfg.MaxWrong {
+					return attempt, errors.New("错误应答重传次数已耗尽")
+				}
+				wrong++
+				reason = "wrong_ack"
+			default:
+				return attempt, fmt.Errorf("未知应答状态 %d", status)
+			}
+		}
+		if attempt >= maxChunkAttempts {
+			return attempt, errors.New("单包总发送次数已耗尽")
+		}
+	}
+}
+
+// ackEvents 仅在单任务的升级协程内复用，记录本次读取来源和仍可用的通知通道。
+type ackEvents struct {
+	updates <-chan *redis.Message
+	source  string
+}
+
+// waitAck 在截止时也读取一次应答。只有读成功且无有效应答才算超时，取消或截止读取失败直接返回。
+func (m *Manager) waitAck(ctx context.Context, key string, sent int64, timeout time.Duration, events *ackEvents) (int64, bool, error) {
+	// 无效或重复通知不重置本次发送的截止时间，也不影响固定轮询节奏。
+	until := time.Now().Add(timeout)
+	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(m.cfg.PollInterval)
 	defer ticker.Stop()
-
 	for {
+		expired := false
 		select {
 		case <-ctx.Done():
-			m.logger.InfoContext(ctx, "ota.chunk_canceled", "macno", macno, "offset", offset)
-			return -1
+			return 0, false, ctx.Err()
 		case <-deadline.C:
-			m.logger.WarnContext(ctx, "ota.chunk_timeout", "macno", macno, "offset", offset, "timeout", m.cfg.ChunkTimeout)
-			return -1
+			events.source = "deadline"
+			expired = true
 		case <-ticker.C:
-			rawStr, ok, err := m.store.GetRaw(ctx, macno+":update")
-			if err != nil || !ok {
+			events.source = "poll"
+		case _, open := <-events.updates:
+			if !open {
+				// 禁用关闭的通道，避免空读忙循环，后续分包沿用轮询。
+				events.updates = nil
 				continue
 			}
-			var res map[string]any
-			if err := json.Unmarshal([]byte(rawStr), &res); err != nil {
-				continue
+			// 消息只用于唤醒，真实状态必须取自设备的应答键。
+			events.source = "event"
+		}
+		if !expired && !time.Now().Before(until) {
+			expired = true
+			events.source = "deadline"
+		}
+		raw, ok, err := m.store.GetRaw(ctx, key)
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		if err != nil {
+			// 沿用轮询容错；截止仍无法读到 Redis 时，不将存储故障记作设备超时。
+			if expired {
+				return 0, false, fmt.Errorf("读取应答失败: %w", err)
 			}
-			if store.FlexInt64(res["ctime"]) < sendTime {
-				continue
+			continue
+		}
+		if ok {
+			// COMPAT: 设备上行 flag=2，并非下行分块标志。数字字符串与整数均可，禁止将小数截断为成功。
+			var ack struct {
+				CTime  json.Number `json:"ctime"`
+				Status json.Number `json:"status"`
 			}
-			// 校验 status 字段存在且为合法数字，避免缺失/非法字段被误判为成功值 0。
-			statusVal, statusOK := store.FlexInt64OK(res["status"])
-			if !statusOK {
-				continue
+			if json.Unmarshal([]byte(raw), &ack) == nil {
+				ctime, tsErr := ack.CTime.Int64()
+				status, statusErr := ack.Status.Int64()
+				if tsErr == nil && ctime >= sent && statusErr == nil {
+					if err := m.store.DeleteIfEqual(ctx, key, raw); err != nil {
+						return 0, false, fmt.Errorf("消费应答失败: %w", err)
+					}
+					return status, true, nil
+				}
 			}
-			// COMPAT: 对齐原 PHP ShouhuojiCtl::updatecommand (ShouhuojiCtl.php:622-627)，不校验应答中的 flag。
-			// 真机 09C3 上行应答的 flag 为设备应答标识（生产实测为 2），并非回显下行分块标志（0=中间块/1=末块），
-			// 若与下行 flag 比对会导致所有分块应答被跳过直至超时。
-			_ = m.store.DeleteIfEqual(ctx, macno+":update", rawStr)
-			return int(statusVal)
+		}
+		if expired {
+			return 0, false, nil
 		}
 	}
 }

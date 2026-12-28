@@ -478,7 +478,7 @@ func (h *Handler) handleCheckUpdate(ctx context.Context, data []byte, hdr protoc
 	h.callbacks.Enqueue(h.newCallbackJob(ctx, "check_update", urlGZHCheckUpdate, body, callback.LaneCritical, false))
 }
 
-// handleUpdate 将设备升级结果保存到主库的 :update 键。
+// handleUpdate 写入主库 :update 成功后才通知订阅方重读，发布失败仍可轮询原键。
 // 下游可读取该键获取结果，此路径没有平台回调或设备 ACK。
 func (h *Handler) handleUpdate(ctx context.Context, data []byte, hdr protocol.FrameHeader) {
 	macno := hdr.MacNo.String()
@@ -489,6 +489,9 @@ func (h *Handler) handleUpdate(ctx context.Context, data []byte, hdr protocol.Fr
 	if err := h.store.SetJSON(ctx, macno+":update", payload); err != nil {
 		h.metrics.RedisErrors.Add(1)
 		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_update_failed", "macno", macno, "error", err)
+	} else if err := h.store.PublishOTAUpdate(ctx, macno); err != nil {
+		h.metrics.RedisErrors.Add(1)
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.publish_update_failed", "macno", macno, "error", err)
 	}
 	h.logger.DebugContext(ctx, "device.update", "macno", macno, "flag", payload["flag"], "status", payload["status"])
 }

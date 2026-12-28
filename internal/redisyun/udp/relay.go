@@ -6,13 +6,16 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 
 	"gateway-szld/internal/logutil"
+	"gateway-szld/internal/redisyun/protocol"
 )
 
 // relayPacket 是中转监听接收的 JSON 指令，指定下行目标与原始设备报文。
@@ -77,10 +80,16 @@ func (s *Server) handleRelayPacket(data []byte, remote *net.UDPAddr) {
 	if _, err := s.deviceConn.WriteToUDP(cmd, target); err != nil {
 		s.metrics.ReplySendErrors.Add(1)
 		relayCtx := logutil.WithTraceID(context.Background(), logutil.NewTraceID())
-		s.logs.LimitedContext(relayCtx, slog.LevelWarn, "relay.forward_failed", "target", target.String(), "error", err)
+		fields := append(relayOTAFields(cmd), "target", target.String(), "error", err)
+		s.logs.LimitedContext(relayCtx, slog.LevelWarn, "relay.forward_failed", fields...)
 		return
 	}
 	s.metrics.RelayForwarded.Add(1)
+	// 写入本机 UDP 成功不能证明设备已应答。
+	if fields := relayOTAFields(cmd); fields != nil {
+		relayCtx := logutil.WithTraceID(context.Background(), logutil.NewTraceID())
+		s.logger.InfoContext(relayCtx, "relay.ota_chunk_written", append(fields, "target", target.String())...)
+	}
 }
 
 // isRelaySourceAllowed 优先使用显式白名单，配置错误导致名单为空时仍拒绝请求。
@@ -97,4 +106,16 @@ func (s *Server) isRelaySourceAllowed(ip net.IP) bool {
 	// COMPAT: 对应 PHP redisyun.php:50-52 (FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE)；
 	// 未配置白名单时仅允许环回/私网/链路本地/未指定地址，边缘 IANA 保留段（如 CGNAT 100.64.0.0/10）未放行。
 	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified()
+}
+
+// relayOTAFields 只识别固定 512 字节固件区的下行块，校验结果仅用于日志，不干预中转。
+func relayOTAFields(cmd []byte) []any {
+	if len(cmd) != 541 || !protocol.IsDeviceFrame(cmd) || cmd[5] != 0x06 || cmd[18] > 1 {
+		return nil
+	}
+	h, err := protocol.ParseFrameHeader(cmd)
+	if err != nil || h.CmdHex != "09C3" || !h.LenMatch || !h.CRCMatch || protocol.CRC16(cmd[25:537]) != binary.BigEndian.Uint16(cmd[537:539]) {
+		return nil
+	}
+	return []any{"macno", h.MacNo.Raw, "version", fmt.Sprintf("%X", cmd[19:21]), "offset", binary.BigEndian.Uint32(cmd[21:25]), "flag", cmd[18], "bytes", len(cmd)}
 }

@@ -11,5 +11,6 @@
 - **日志**：`logutil` 异步对齐、`trace_id`、限流，按设备、终端和事件核对业务结果 → [业务异常排查](docs/logging.md#业务异常排查)
 - **提交**：`<type>(<scope>): <摘要>`，附详述 → [提交](docs/commit.md)
 - **接口**：过期/无用标 `Deprecated` 或删除 → [API](docs/api-maintenance.md)
+- **固件升级**：[分块重传、日志与验收](docs/swooleyun-configuration.md#固件升级)
 - **设备定位**：仅在有效坐标变化时可靠投递，保留心跳与手动应答 → [定位契约与配置](docs/设备定位.md)
 - **详档**：[配置](docs/redisyun-configuration.md)·[协议](docs/redisyun-protocol-reference.md)·[兼容](docs/redisyun-php-compat.md)·[部署对照](docs/redisyun-deployment-parity.md)·[消息](docs/消息网关.md)·[SwooleYun](docs/swooleyun-configuration.md)

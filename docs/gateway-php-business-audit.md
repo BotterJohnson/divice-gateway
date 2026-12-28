@@ -35,7 +35,7 @@
 
 1. **开机拒单后订单可能停在使用中。** 支付逻辑先保存 `order_status=1`，符合条件时扣余额，再调用开机且忽略同步返回。Go 新增监控池满和监控写入失败两条发包前拒单路径，返回 0 后没有设备应答或超时任务。回调接收端依赖失败结果把订单改为 3。PHP 原有离线拒单也有这个缺口。应先验证拒单时订单和余额如何补偿，不能只看 HTTP 响应。 [支付与下发](/D:/Botter/WorkProject/szld/application/common/model/DeviceOrder.php:31) · [Go 拒单](../internal/swooleyun/api/handler.go#L208) · [订单回调](/D:/Botter/WorkProject/szld/application/api/controller/Device.php:150)
 2. **成功应答与平台成功存在间隔。** 两版收包端都会先删 `:response_<sysnum>` 再投递成功回调。Go 在动态回调配额耗尽、队列满或 HTTP 超时时可能失去这次通知，监控键已经消失。反向时序下，超时先将订单改成 3，迟到的成功回调只能查状态 1 的订单。Go 的唯一标识能阻止旧定时器删新任务，设备协议仍只有流水号。 [PHP 收包](/D:/Botter/WorkProject/szld/swooleyun/redisyun/redisreal.php:355) · [Go 收包](../internal/redisyun/handler/handler.go#L302) · [回调配额](../internal/redisyun/callback/dispatcher.go#L200) · [超时领取](../internal/swooleyun/api/handler.go#L287)
-3. **升级状态存在写入顺序问题。** 应用在 HTTP 调用返回后无条件写 `is_update=1`，回调按机号写 0。Go 文件不存在或池满时异步回调失败，若回调先到，随后写 1 会覆盖终态。文件检查也先于同设备互斥，已有任务时另一请求的无效文件仍可能发失败回调，提前解除原任务状态。需要按任务归属验证重复、拒单和早到回调。 [应用状态写入](/D:/Botter/WorkProject/szld/application/api/controller/Device.php:231) · [接单顺序](../internal/swooleyun/api/handler.go#L648) · [同机互斥](../internal/swooleyun/ota/manager.go#L117)
+3. **升级状态存在写入顺序问题。** 应用在 HTTP 调用返回后无条件写 `is_update=1`，回调按机号写 0。Go 文件不存在或池满时异步回调失败，若回调先到，随后写 1 会覆盖终态。Go 已在文件检查前预留设备席位，同机占用时拒单且不发失败回调。需要按任务归属验证重复、拒单和早到回调。 [应用状态写入](/D:/Botter/WorkProject/szld/application/api/controller/Device.php:231) · [接单顺序](../internal/swooleyun/api/handler.go#L711) · [同机互斥](../internal/swooleyun/ota/manager.go#L117)
 4. **停止指令的流水和同步结果有原有缺口。** APK 只传机号和回调地址。两版都要求 `:jump` 同时含 `sysnum` 和 `macnum` 才覆盖流水；本次核对的三种心跳没有写入 `macnum`。仅依赖这些心跳时，停止帧流水为 0。两版的活跃收包端均未给 `:09C002*` 写同步结果，默认会等约 5 秒。设备上报的停止流水能否匹配订单，需要真机核对。旧 `09C0/02` 还缺少接收方读取的 `stop_type`。 [APK](/D:/Botter/WorkProject/szld/application/apk/controller/Index.php:333) · [PHP 停止](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:75) · [心跳解析](../internal/redisyun/protocol/parser.go#L177) · [Go 停止](../internal/swooleyun/api/handler.go#L366) · [停止落库](/D:/Botter/WorkProject/szld/application/api/controller/Device.php:178)
 
 ## message
@@ -61,7 +61,7 @@ PHP 的 7518 入口加载 `redisreal.php`，由 `Monitor::index` 分派。Go 对
 | 0902 | 基础心跳回 ACK，扩展心跳写 `:jump`。普通与床垫通知 CBD、GZH，床只通知 CBD。床垫为 000c、800c、001c、801c，床为 0030、8030。 [心跳](../internal/redisyun/handler/handler.go#L218) |
 | 09C0 | 子类 1 删除开机监控，读 `:start`；子类 2 读 `:stop`。使用动态 URL 回调。[交易](../internal/redisyun/handler/handler.go#L292) |
 | 09C1 | 子类 1 提取流水和停止原因，回调 CBD、GZH，向设备回带流水和 A3 的 ACK。 [停止](../internal/redisyun/handler/handler.go#L351) |
-| 09C2、09C3 | 查询写 `:check_update` 并通知两站，子类 2 才附状态和时间。块应答写 `:update` 的 flag、status、ctime，供 OTA 读取。 [升级应答](../internal/redisyun/handler/handler.go#L376) |
+| 09C2、09C3 | 查询写 `:check_update` 并通知两站，子类 2 才附状态和时间。块应答将 flag、status、ctime 写入 `:update`，成功后发布通知唤醒 OTA 读键，保留轮询兜底。 [升级应答](../internal/redisyun/handler/handler.go#L376) |
 | 09C6 | 按三种机型解析，写 `:09C6` 的 `ctime/data`，向 CBD 投递 mode、mode_matt 或 mode_bed。 [模式](../internal/redisyun/handler/handler.go#L409) |
 | 09C8、09CB | 定位和处方应答分别写 `:09C8`、`:09CB` 的 `ctime/data`，供 HTTP 侧同步读取。 [定位与处方](../internal/redisyun/handler/handler.go#L450) |
 | 其他指令 | 未识别的 09 子命令静默。非 09 应答含 088A、0084、0004 和通用分支，按命令键保存。非设备报文 PHP 回显，Go 生产默认关闭回显。 [普通应答](../internal/redisyun/handler/handler.go#L483) · [回显](../internal/redisyun/handler/handler.go#L138) |
@@ -85,7 +85,7 @@ PHP 的 7518 入口加载 `redisreal.php`，由 `Monitor::index` 分派。Go 对
 | modeSet（4） | 300 | 同一 09C6 数据区，双方均不校验应答时间。Go 额外清旧键，设备无新应答时可能从立即返回旧值变成等待超时。 [模式](../internal/swooleyun/api/handler.go#L457) |
 | prescription（2） | 248 | 偶数位十六进制数据下发 09CA，清理并按时间读取 09CB，两层应答由 APK 消费。 [处方](../internal/swooleyun/api/handler.go#L482) · [调用方](/D:/Botter/WorkProject/szld/application/apk/controller/Index.php:233) |
 | amap（1） | 358 | 09C8 定位，Go 发包前清旧键，PHP 可读到此前的定位。 [定位](../internal/swooleyun/api/handler.go#L559) |
-| check_upgrade（6） | 448、637 | 09C2 查询，最多等 20 秒，Go 额外清旧键。缺参或离线时 Go 返回错误 JSON，PHP 存在变量写错和未定义方法。上游 Task 只判断响应体是否非空，收到错误 JSON 也会显示请求成功。 [查询](../internal/swooleyun/api/handler.go#L580) · [任务判断](/D:/Botter/WorkProject/szld/application/api/controller/Task.php:58) |
+| check_upgrade（6） | 448、637 | 09C2 查询，最多等 20 秒，Go 清旧键，入口和发送前若发现同机 OTA 占用则返回“设备升级中”。缺参或离线时 Go 返回错误 JSON，PHP 存在变量写错和未定义方法。上游 Task 只判断响应体是否非空，收到错误 JSON 也会显示请求成功。 [查询](../internal/swooleyun/api/handler.go#L622) · [任务判断](/D:/Botter/WorkProject/szld/application/api/controller/Task.php:58) |
 | upgrade（1） | 486、536、605 | 受理成功保留字符串码 `"1"`，按块下发 09C3，终态回调含机号、结果码、消息和时间。并发、拒单和尾块有差异。 [接单](../internal/swooleyun/api/handler.go#L634) |
 | sendMessage（1） | 654、707 | 常规 notifyH5 路径可达。直接传顶层 udid 时，PHP 保留 data 字符串，Go 会将合法 JSON 作为值写入 UDP 封套。缺省 data 时 PHP 默认 0，Go 为空字符串。Go 追加 trace_id。 [发送](../internal/swooleyun/api/handler.go#L702) |
 
@@ -100,8 +100,8 @@ PHP 的 7518 入口加载 `redisreal.php`，由 `Monitor::index` 分派。Go 对
 ### OTA 边界复核
 
 - PHP HEAD 超时 1 秒，Go 默认 2 秒。Go 默认最多 8 个并发、单文件 16 MiB，下载空文件判失败，按设备互斥。工作区实际枚举到 222 个 .bin，最大 786,380 字节，3 个空文件，非空文件中没有长度为 512 整数倍的样本。文件存在不代表当前升级任务引用它。[固件下载](../internal/swooleyun/httpclient/client.go#L145)
-- 块内及整帧均有 CRC，常规块 512 字节，末块补 FF。双方对状态 1、2 重发当前块，默认累计错误超过 5 次失败。真机 `09C3` 上行应答 `flag` 固定为 `2`（不回显下行 `0`/`1`），Go 现已与 PHP 对齐，仅校验时间和合法 `status`，不再按 `flag` 过滤。 [PHP 应答](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:620) · [Go 应答](../internal/swooleyun/ota/manager.go#L458)
-- PHP 7.1 隔离容器内以本机 HTTP 文件复现原读取循环，512 字节样本读取长度为 `[512,0]`，1024 字节为 `[512,512,0]`。PHP 会把额外空读填成全 FF 末块。Go 直接标记最后一个真实块。HTTP 流何时报告 EOF 与传输分段有关，不能仅按文件大小推断所有线上分块。 [PHP 循环](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:556) · [Go 循环](../internal/swooleyun/ota/manager.go#L222)
+- 块内及整帧均有 CRC，常规块 512 字节，末块补 FF。PHP 累计错误超过 5 次失败。Go 按块计数，状态 1、2 最多重传 5 次，超时最多重传 3 次，每块含首次最多发送 6 次。详见[固件升级](swooleyun-configuration.md#固件升级)。真机 `09C3` 上行应答 `flag` 固定为 `2`（不回显下行 `0`/`1`），Go 校验应答时间和整数状态，不按 `flag` 过滤。 [PHP 应答](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:620) · [Go 应答](../internal/swooleyun/ota/manager.go#L544)
+- PHP 7.1 隔离容器内以本机 HTTP 文件复现原读取循环，512 字节样本读取长度为 `[512,0]`，1024 字节为 `[512,512,0]`。PHP 会把额外空读填成全 FF 末块。Go 直接标记最后一个真实块。HTTP 流何时报告 EOF 与传输分段有关，不能仅按文件大小推断所有线上分块。 [PHP 循环](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:556) · [Go 循环](../internal/swooleyun/ota/manager.go#L393)
 
 ## 验证范围
 

@@ -87,6 +87,26 @@ HTTP 200 且 `code=1` 时，`data.request_id` 对应原请求。`accepted` 表�
 - `/api/ShouhuojiCtl/sendMessage` / `sendmessage`（校验终端 60 秒在线后经 UDP 19999 转发至 `message` 网关，透传 `trace_id`）
 - 健康检查：`/`、`/api/`、`/healthz`
 
+## 固件升级
+
+`upgrade` 在检查文件前预留设备席位。同机重复升级直接拒绝，不发失败回调。`check_upgrade` 在查询入口和发包前检查席位，发现占用就返回 `code=0`、`设备升级中`，不取消已发出的查询。
+
+固件下载后，swooleyun 在首帧发送前为本次升级订阅一次 Redis 频道，所有块复用同一订阅。默认最多 8 台设备并发，需预留 8 条订阅连接。redisyun 成功写入原键 `<机号>:update` 后，向 `szld:ota:ack:<db>:<大写机号>` 发布 `1`，其中 `<db>` 是双方共用的 Redis 业务库编号。通知只唤醒读键，判断结果仍以键值为准。
+
+要加速应答，Redis 必须允许 redisyun 发布、swooleyun 订阅对应频道。通知丢失、权限不足、订阅断开或对端仍是旧版时，仍可每 300 毫秒轮询原键，到期再读一次。混用期间，重传策略取决于 swooleyun 的版本。旧版会忽略通知。新版订阅失败时记录 `ota.poll_fallback`，可查 `ota.chunk_ack` 的 `source` 区分通知（`event`）、轮询（`poll`）和到期读取（`deadline`）。
+
+每块首次发送后，首块等 15 秒，中间块等 3 秒，末块等 30 秒。只有一块时按末块算。
+
+- 超时后按原偏移重发原帧，最多重传 3 次，分别等 5、8、15 秒。连续超时共发 4 次。
+- `status=1/2` 最多触发 5 次重传，沿用当前等待时长。两类重传混合时，每块含首次最多发 6 次。未知整数状态或到期读取 Redis 失败时终止升级。
+- 只有 `status=0` 才推进进度。`<机号>:upgrade_speed` 按已确认块数占总块数的百分比向下取整，任务结束时清理。重传成功后若还有下一块，先静默 300 毫秒，再按发送流程清旧应答。上行 `09C3` 不带偏移量，静默窗无法排除更晚到达的重复应答。
+
+按机号、版本和偏移量对照 `ota.chunk_sent`、`relay.ota_chunk_written`、`ota.chunk_ack` 和 `ota.chunk_timeout`。中转写入成功仅表示本机 UDP 写入成功。`ota.task_finished` 汇总重传和耗时。任务结束后释放席位，若提供回调地址则发一次表单，含 `macno`、`code`（成功 1、失败 0）、`msg`、`time` 和可选的 `task_id`。用 `ota.callback_sent` 或 `ota.callback_failed` 核对发送结果，另查业务端是否更新状态。
+
+本机 Windows 单设备模拟（miniredis、环回 UDP、上行直接调用 HandlePacket，无额外延迟），同一份 28,644 字节固件每组跑 1 次。新版发送端配旧收包端（41c20cb，临时 overlay）从提交到成功回调用时 17.2633067 秒，配新版收包端用时 121.8692 毫秒。两组均确认 56 包、零重传，分别全部通过轮询和通知读到应答。该结果不代表真机耗时。
+
+本地执行 `go test -count=1 ./internal/swooleyun/... ./internal/redisyun/...`。设备协议、回调、Redis 键和端口不变，无新增服务、依赖或配置项。等在途升级结束后，先更新并重启 redisyun，再更新并重启 swooleyun。回滚时先恢复并重启旧版 swooleyun，再恢复并重启旧版 redisyun。真机仍需逐机型验证同偏移重传、整块和非整块末包，重启后核对实际版本。
+
 ## 开机超时与 PHP 差异
 
 - `COMPAT` Go 发包前预留监控名额，并一次写入 `<macno>:start` 与 `<macno>:response_<sysnum>`。名额用尽时返回 `code=0`、`服务繁忙`，Redis 写入报错时返回 `code=0`、`发送失败`。两种情况均在发包前返回。PHP 在成功发包后才写超时记录。

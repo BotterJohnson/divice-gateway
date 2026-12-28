@@ -34,7 +34,6 @@ const (
 	defaultPollInterval     = 100 * time.Millisecond
 	defaultMaxStartWatchers = 2048
 	defaultOTAMaxWorkers    = 8
-	defaultOTAChunkTimeout  = 15 * time.Second
 	defaultOTAMaxFWBytes    = int64(16 << 20) // 16 MiB
 	defaultShutdownTimeout  = 10 * time.Second
 	defaultLogLevel         = "INFO"
@@ -61,7 +60,7 @@ type Config struct {
 	PollInterval       time.Duration
 	MaxStartWatchers   int
 	OTAMaxWorkers      int
-	OTAChunkTimeout    time.Duration
+	OTAChunkTimeout    time.Duration // 零值启用 OTA 分包等待策略，正值固定所有等待时长。
 	OTAMaxFWBytes      int64
 	ShutdownTimeout    time.Duration
 	LogLevel           slog.Level
@@ -244,7 +243,6 @@ func LoadConfig(envFile string) (Config, error) {
 		PollInterval:       defaultPollInterval,
 		MaxStartWatchers:   defaultMaxStartWatchers,
 		OTAMaxWorkers:      otaWorkers,
-		OTAChunkTimeout:    defaultOTAChunkTimeout,
 		OTAMaxFWBytes:      int64(otaMaxMB) << 20,
 		ShutdownTimeout:    defaultShutdownTimeout,
 		LogLevel:           logLevel,
