@@ -196,3 +196,11 @@ func BuildUpgradeChunkFrame(macno string, flag uint8, versionHex string, offset 
 
 	return buildFrame(macno, 0x09C3, payload)
 }
+
+// BuildAmap2 仅接受 0x06 的完整机号，避免旧组帧逻辑裁剪或补零后发给其他设备。
+func BuildAmap2(macno string) ([]byte, error) {
+	if len(macno) != 16 || strings.TrimSpace(macno) != macno {
+		return nil, ErrInvalidMacNo
+	}
+	return buildFrame(macno, 0x09CC, []byte{0})
+}

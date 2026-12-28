@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"gateway-szld/internal/geo2"
 	"gateway-szld/internal/logutil"
 	"gateway-szld/internal/redisyun/callback"
 	"gateway-szld/internal/redisyun/location"
@@ -39,6 +40,10 @@ const (
 
 // Config 描述业务处理器的可配置行为。
 type Config struct {
+	// AcceptGeo2 将校验通过的应答交给内存队列。
+	AcceptGeo2 func(context.Context, string, string, int, int64, protocol.Geo2Reply) (bool, error)
+
+	Geo2Store         *geo2.Store                                                            // 仅启用定位 2.0 时保存合格心跳的下发快照。
 	ReportLocation    func(context.Context, string, string, location.Point, time.Time) error // 为空时不启用额外定位处理。
 	EchoUnknownPacket bool                                                                   // REDISYUN_ECHO_UNKNOWN，开启后向非设备 UDP 报文返回 Received:<原文>。
 }
@@ -105,7 +110,7 @@ func (h *Handler) HandleHeaderError(ctx context.Context, data []byte, remote *ne
 	)
 }
 
-// HandleParsedPacket 处理已由收包侧解析过帧头的设备报文，避免重复调用 ParseFrameHeader。
+// HandleParsedPacket 按实际地址长度分派命令，只有疑似地址损坏的定位帧才走额外隔离检查。
 func (h *Handler) HandleParsedPacket(ctx context.Context, data []byte, remote *net.UDPAddr, hdr protocol.FrameHeader) [][]byte {
 	// COMPAT: PHP redisreal.php:16-39 未对上行帧做 CRC16 或声明长度自检；
 	// Go 记录校验指标与日志，原有业务仍照常处理。只有新增的位置持久化要求通过校验。
@@ -139,7 +144,13 @@ func (h *Handler) HandleParsedPacket(ctx context.Context, data []byte, remote *n
 		"len_match", hdr.LenMatch,
 	)
 
-	// 每个合法设备包都刷新 <macno>:COM 连接地址与活跃时间。
+	// 09CC 只允许匹配下发时的快照，即使关闭功能也不能刷新旧地址或返回 ACK。
+	if hdr.CmdHex == "09CC" {
+		h.handleGeo2(ctx, data, hdr, remote)
+		return nil
+	}
+
+	// 原有设备包继续刷新 <macno>:COM 连接地址与活跃时间。
 	if remote != nil {
 		if err := h.store.SetCOM(ctx, macno, remote.IP.String(), remote.Port, now.Unix()); err != nil {
 			h.metrics.RedisErrors.Add(1)
@@ -149,12 +160,13 @@ func (h *Handler) HandleParsedPacket(ctx context.Context, data []byte, remote *n
 
 	// 0x09 为设备主动上报指令大类（登录、心跳、交易/模式/定位/升级/处方），其余为设备对平台下发指令的应答（对齐 redisreal.php:39）。
 	if hdr.CmdHigh == 0x09 {
-		return h.handleActiveCmd(ctx, data, hdr, now)
+		return h.handleActiveCmd(ctx, data, hdr, remote, now)
 	}
 	h.handleDeviceResponse(ctx, data, hdr, now)
 	return nil
 }
 
+// handleUnknownPacket 仅在开启兼容开关时回显已排除 09CC 的非设备包。
 func (h *Handler) handleUnknownPacket(data []byte) [][]byte {
 	h.metrics.UnknownPackets.Add(1)
 	// COMPAT: PHP redisreal.php:139-147 对非设备帧无条件回显 "Received:" . $data；
@@ -169,13 +181,13 @@ func (h *Handler) handleUnknownPacket(data []byte) [][]byte {
 	return nil
 }
 
-// handleActiveCmd 分派设备主动上报的 09 系列指令，并返回需要发送的协议应答。
-func (h *Handler) handleActiveCmd(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) [][]byte {
+// handleActiveCmd 分派旧版 09 系列指令，仅心跳需要原始 UDP 端点。
+func (h *Handler) handleActiveCmd(ctx context.Context, data []byte, hdr protocol.FrameHeader, remote *net.UDPAddr, now time.Time) [][]byte {
 	switch hdr.CmdLow {
 	case 0x01: // 登录
 		return h.handleLogon(ctx, data, hdr)
 	case 0x02: // 心跳
-		return h.handleHeartbeat(ctx, data, hdr, now)
+		return h.handleHeartbeat(ctx, data, hdr, remote, now)
 	case 0xC0: // 联机交易应答
 		h.handleOnlineReply(ctx, data, hdr)
 		return nil
@@ -235,8 +247,8 @@ func (h *Handler) handleLogon(ctx context.Context, data []byte, hdr protocol.Fra
 // handleHeartbeat 根据缓存的设备型号处理扩展状态，并用状态库决定心跳应答中的设备状态。
 // 状态键缺失或查询失败时，仍按默认状态生成应答。
 // 型号缺失时走普通设备分支。基础心跳仍回 ACK，只有扩展心跳才写 :jump 并投递回调。
-// 三类心跳共用定位过滤逻辑，运行状态不影响坐标采集。
-func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) [][]byte {
+// 三类心跳仅向 CBD 传递合格的定位收包时间，原表单继续用于 GZH。
+func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol.FrameHeader, remote *net.UDPAddr, now time.Time) [][]byte {
 	macno := hdr.MacNo.String()
 
 	mtype, _, err := h.store.GetMType(ctx, macno)
@@ -256,7 +268,8 @@ func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol
 				h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_jump_failed", "macno", macno, "error", err)
 			}
 			body := protocol.EncodePHPForm(payload)
-			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_matt", urlCBDBeatMatt, body, callback.LaneHeartbeat, false))
+			cbd := h.geo2Heartbeat(ctx, data, hdr, remote, payload, short, body)
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_matt", urlCBDBeatMatt, cbd, callback.LaneHeartbeat, false))
 			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_matt", urlGZHBeatMatt, body, callback.LaneHeartbeat, false))
 			h.observeLocation(ctx, hdr, payload, !short)
 		}
@@ -271,7 +284,8 @@ func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol
 			}
 			body := protocol.EncodePHPForm(payload)
 			// 沿用 PHP redisreal.php:536-537 行为：床心跳仅回调 cbd，不回调 gzh。
-			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_bed", urlCBDBeatBed, body, callback.LaneHeartbeat, false))
+			cbd := h.geo2Heartbeat(ctx, data, hdr, remote, payload, short, body)
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat_bed", urlCBDBeatBed, cbd, callback.LaneHeartbeat, false))
 			h.observeLocation(ctx, hdr, payload, !short)
 		}
 	default:
@@ -284,7 +298,8 @@ func (h *Handler) handleHeartbeat(ctx context.Context, data []byte, hdr protocol
 				h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_jump_failed", "macno", macno, "error", err)
 			}
 			body := protocol.EncodePHPForm(payload)
-			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat", urlCBDBeat, body, callback.LaneHeartbeat, false))
+			cbd := h.geo2Heartbeat(ctx, data, hdr, remote, payload, short, body)
+			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat", urlCBDBeat, cbd, callback.LaneHeartbeat, false))
 			h.callbacks.Enqueue(h.newCallbackJob(ctx, "beat", urlGZHBeat, body, callback.LaneHeartbeat, false))
 			h.observeLocation(ctx, hdr, payload, !short)
 		}
@@ -574,7 +589,7 @@ func (h *Handler) handlePrescriptionReply(ctx context.Context, data []byte, hdr 
 }
 
 // handleDeviceResponse 将非 09 系列下发应答写入 <macno>:<CmdHex>。
-// 0084 和 0004 的地址端口结果也写 Redis，并额外记录 device.server_info 日志。
+// 0084 和 0004 的地址端口结果也写 Redis。
 func (h *Handler) handleDeviceResponse(ctx context.Context, data []byte, hdr protocol.FrameHeader, now time.Time) {
 	macno := hdr.MacNo.String()
 	save, isServerInfo, short := protocol.ParseDeviceResponse(data, hdr, now.Unix())

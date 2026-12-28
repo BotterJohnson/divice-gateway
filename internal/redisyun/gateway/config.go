@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,12 @@ type Config struct {
 	DeviceRedis  redisclient.RedisConfig // 查询控制心跳回包状态的客户端配置，拥有独立连接池。
 	DevicePrefix string                  // 状态库键名前缀，后接设备机号。
 	RedisTimeout time.Duration           // 单次 Redis 操作共享其调用方的剩余上下文期限。
+
+	DisableLegacyGeoCapture bool   // 只关闭 0902/09C8 新坐标采集，零值沿用旧行为。
+	Geo2URL                 string // 仅配置完整 collect 地址时启用 2.0。
+	Geo2Token               string // collect 独立令牌，不与旧 report 混用。
+	Geo2PayloadKey          string // 兼容旧配置，内存队列不使用密钥。
+	Geo2LogDir              string // 专用业务日志目录，默认使用 LogDir 下的 geo2。
 
 	// 异步 HTTP 回调配置。
 	// 设置 CallbackURL 后，选中的固定域名保留原路径并舍弃原查询参数，另一个固定域名跳过投递。
@@ -275,6 +282,10 @@ func LoadConfig(envFile string) (Config, error) {
 	}
 
 	logDir := strings.TrimSpace(lookupSetting(values, "internal/redisyun/log", "REDISYUN_LOG_DIR"))
+	capture, err := strconv.ParseBool(strings.TrimSpace(lookupSetting(values, "1", "REDISYUN_LEGACY_GEO_CAPTURE")))
+	if err != nil {
+		return Config{}, errors.New("REDISYUN_LEGACY_GEO_CAPTURE 必须是布尔值")
+	}
 	logRetentionDays, err := parseNonNegInt(lookupSetting(values, "15", "REDISYUN_LOG_RETENTION_DAYS"), "REDISYUN_LOG_RETENTION_DAYS")
 	if err != nil {
 		return Config{}, err
@@ -326,6 +337,12 @@ func LoadConfig(envFile string) (Config, error) {
 		LogRetentionDays:       logRetentionDays,
 		EchoUnknownPacket:      echoUnknown,
 		ShutdownTimeout:        10 * time.Second,
+
+		DisableLegacyGeoCapture: !capture,
+		Geo2URL:                 strings.TrimSpace(lookupSetting(values, "", "REDISYUN_GEO2_URL")),
+		Geo2Token:               lookupSetting(values, "", "SZLD_GEO2_CALLBACK_TOKEN"),
+		Geo2PayloadKey:          lookupSetting(values, "", "REDISYUN_GEO2_PAYLOAD_KEY", "SZLD_GEO2_QUEUE_SECRET"),
+		Geo2LogDir:              strings.TrimSpace(lookupSetting(values, "", "SZLD_GEO2_LOG_DIR")),
 	}
 	if err := cfg.validateLocation(); err != nil {
 		return Config{}, err
@@ -335,6 +352,9 @@ func LoadConfig(envFile string) (Config, error) {
 
 // validateLocation 只允许固定路径，明文 HTTP 仅用于同机回环，避免令牌随错误配置流出。
 func (cfg Config) validateLocation() error {
+	if cfg.Geo2URL != "" && (strings.TrimSpace(cfg.Geo2Token) == "" || cfg.geo2LogPath() == "") {
+		return errors.New("定位 2.0 需要回调令牌和日志目录")
+	}
 	if cfg.LocationURL == "" {
 		return nil
 	}
@@ -350,6 +370,14 @@ func (cfg Config) validateLocation() error {
 		return errors.New("SZLD_GEO_TOKEN 需要至少 32 字节的单行密钥")
 	}
 	return nil
+}
+
+// geo2LogPath 与下发端一样默认使用服务日志的专用子目录，禁用普通文件时必须显式指定。
+func (cfg Config) geo2LogPath() string {
+	if cfg.Geo2LogDir != "" || cfg.LogDir == "" {
+		return cfg.Geo2LogDir
+	}
+	return filepath.Join(cfg.LogDir, "geo2")
 }
 
 // lookupKeyAcrossSources 按“进程环境优先于 .env”查找单个配置键。

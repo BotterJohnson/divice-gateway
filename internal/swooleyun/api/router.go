@@ -53,6 +53,16 @@ func NewRouter(h *Handler, logger *slog.Logger) *gin.Engine {
 		ctl.Any("/sendmessage", h.SendMessage)
 	}
 
+	// 新定位只注册 POST，其他路径保留 Gin 默认的 404 行为。
+	r.POST(amap2Path, h.Amap2)
+	// 保持定位接口错误方法的 JSON 回执。
+	r.NoRoute(func(c *gin.Context) {
+		if c.Request.URL.Path == amap2Path {
+			c.Header("Allow", "POST")
+			c.AbortWithStatusJSON(405, amap2Response{Msg: "仅支持 POST"})
+		}
+	})
+
 	return r
 }
 
@@ -61,8 +71,13 @@ func NewRouter(h *Handler, logger *slog.Logger) *gin.Engine {
 // 零重派开销，同时完整兼容原 PHP EasySwoole 的 URL 写法。
 func NewHTTPHandler(h *Handler, logger *slog.Logger) http.Handler {
 	engine := NewRouter(h, logger)
+	// 仅旧路由接受 EasySwoole 别名，避免新接口出现未声明的入口或重定向。
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if norm := normalizeEasySwoolePath(req.URL.Path); norm != req.URL.Path {
+			if norm == amap2Path {
+				http.NotFound(w, req)
+				return
+			}
 			req.URL.Path = norm
 		}
 		engine.ServeHTTP(w, req)
@@ -105,10 +120,11 @@ func normalizeEasySwoolePath(rawPath string) string {
 // traceAndAccessLogMiddleware 为每次 HTTP 请求绑定 trace_id（优先沿用 X-Trace-Id）并输出精简访问日志。
 func traceAndAccessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	logs := logutil.NewLimiter(logger)
+	// 定位接口不用调用方传入的追踪号，防止请求号及鉴权数据进入普通日志。
 	return func(c *gin.Context) {
 		start := time.Now()
 		traceID := strings.TrimSpace(c.GetHeader("X-Trace-Id"))
-		if traceID == "" {
+		if traceID == "" || c.Request.URL.Path == amap2Path {
 			traceID = logutil.NewTraceID()
 		}
 		ctx := logutil.WithTraceStart(logutil.WithTraceID(c.Request.Context(), traceID), start)
@@ -119,16 +135,20 @@ func traceAndAccessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 
 		cost := time.Since(start)
 		status := c.Writer.Status()
-		attrs := []any{
-			"method", c.Request.Method,
-			"path", c.Request.URL.Path,
-			"status", status,
-			"client_ip", c.ClientIP(),
-			"cost", cost,
-		}
-		for _, key := range []string{"business_code", "macno", "udid", "failure_reason", "offline_reason"} {
-			if value, ok := c.Get(key); ok {
-				attrs = append(attrs, key, value)
+		// 定位只记固定路径、状态和耗时，不接收代理头带入的 IP 或其他业务字段。
+		attrs := []any{"path", amap2Path, "status", status, "cost", cost}
+		if c.Request.URL.Path != amap2Path {
+			attrs = []any{
+				"method", c.Request.Method,
+				"path", c.Request.URL.Path,
+				"status", status,
+				"client_ip", c.ClientIP(),
+				"cost", cost,
+			}
+			for _, key := range []string{"business_code", "macno", "udid", "failure_reason", "offline_reason"} {
+				if value, ok := c.Get(key); ok {
+					attrs = append(attrs, key, value)
+				}
 			}
 		}
 		if status >= 500 {

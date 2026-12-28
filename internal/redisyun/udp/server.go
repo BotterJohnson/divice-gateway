@@ -515,7 +515,8 @@ func (s *Server) processTask(workerID int, task scheduledTask) {
 	}
 
 	// 将收包时生成的 trace_id、链路起点与异步回调追踪器挂载到上下文，串联 UDP / Redis / HTTP 全链路日志。
-	taskCtx := logutil.WithTraceStart(logutil.WithTraceID(s.workerCtx, task.traceID), receivedAt)
+	// 处理耗时允许回退到 worker 时钟，但业务上下文只能携带真实收包时间。
+	taskCtx := logutil.WithTraceStart(logutil.WithTraceID(s.workerCtx, task.traceID), task.receivedAt)
 	tracker := logutil.NewTraceTracker(s.logger, taskCtx, receivedAt)
 	taskCtx = logutil.WithTraceTracker(taskCtx, tracker)
 

@@ -33,7 +33,7 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 
 // StartServer 组装各子模块并启动 UDP 监听，便于生产运行与集成测试。
 // 成功后，回调分发器与待投队列由返回的服务在 Shutdown 中关闭；调用方需提供独立的排空上下文。
-// 若 UDP 启动失败，本函数负责关闭已创建的分发器和待投队列。
+// 若 UDP 启动失败，本函数负责关闭已创建的分发器、待投队列和专用日志。
 func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) (*udp.Server, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -72,10 +72,13 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		OutboxMaxPending:       cfg.OutboxMaxPending,
 		OutboxWakeQueue:        cfg.OutboxWakeQueue,
 	}
-	cb := callback.NewDispatcher(cbCfg, logs, m) // 定义回调器
-	outbox := callback.NewOutbox(cbCfg, st, logs, m)
-
 	hc := handler.Config{EchoUnknownPacket: cfg.EchoUnknownPacket}
+	closeGeo2, err := startGeo2(cfg, st, &hc)
+	if err != nil {
+		return nil, err
+	}
+	cb := callback.NewDispatcher(cbCfg, logs, m)
+	outbox := callback.NewOutbox(cbCfg, st, logs, m)
 	var geo *callback.Outbox
 	if cfg.LocationURL != "" {
 		var tracker location.Tracker
@@ -84,9 +87,11 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		// 限制集中上电时的定位并发，交易投递仍拥有原来的全部 worker。
 		geoCfg.OutboxWorkers = 2
 		geo = callback.NewOutbox(geoCfg, store.NewLocationQueue(st), logs, m)
-		// 重复点只访问内存。首报和变更等待一次有时限的入队，HTTP 和逆地理编码不阻塞 UDP。
-		hc.ReportLocation = func(ctx context.Context, mac, source string, p location.Point, at time.Time) error {
-			return tracker.Observe(ctx, mac, source, p, at, geo.Publish)
+		if !cfg.DisableLegacyGeoCapture {
+			// 停采时仅取消新坐标的入口，旧队列仍可按原配置补投。
+			hc.ReportLocation = func(ctx context.Context, mac, source string, p location.Point, at time.Time) error {
+				return tracker.Observe(ctx, mac, source, p, at, geo.Publish)
+			}
 		}
 	}
 	h := handler.NewHandler(hc, st, cb, outbox, logger, logs, m)
@@ -94,11 +99,16 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 	// 回调通道与待投队列共用关停期限并发排空，避免一方耗尽期限后另一方被迫中断。
 	onDrain := func(drainCtx context.Context) error {
 		var (
-			wg        sync.WaitGroup
-			outboxErr error
-			geoErr    error
-			cbErr     error
+			wg          sync.WaitGroup
+			outboxErr   error
+			geoErr      error
+			receiverErr error
+			cbErr       error
 		)
+		if closeGeo2 != nil {
+			// UDP 排空后停止投递，内存中的未确认任务随进程退出丢弃。
+			wg.Go(func() { receiverErr = closeGeo2(drainCtx) })
+		}
 		if geo != nil {
 			// 定位单独排空，超时由 Redis 租约恢复。
 			wg.Go(func() { geoErr = geo.Close(drainCtx) })
@@ -115,7 +125,7 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 			cbErr = cb.Close(drainCtx)
 		}()
 		wg.Wait()
-		return errors.Join(outboxErr, cbErr, geoErr)
+		return errors.Join(outboxErr, cbErr, geoErr, receiverErr)
 	}
 
 	srv, err := udp.StartServer(ctx, udp.Config{
@@ -128,15 +138,15 @@ func StartServer(ctx context.Context, cfg Config, st *store.Store, logger *slog.
 		Workers:           cfg.Workers,
 		MaxPendingBytes:   cfg.MaxPendingBytes,
 		CoalesceHeartbeat: cfg.CoalesceHeartbeat,
-		PreserveLocations: geo != nil,
+		PreserveLocations: hc.ReportLocation != nil,
 		Shards:            cfg.Shards,
 		ShardQueueSize:    cfg.ShardQueueSize,
 		EchoUnknownPacket: cfg.EchoUnknownPacket,
 		ShutdownTimeout:   cfg.ShutdownTimeout,
 	}, h, logger, logs, m, onDrain) // 启动udp 并 传入参数
 	if err != nil {
-		_ = onDrain(context.Background())
-		return nil, err
+		return nil, errors.Join(err, onDrain(context.Background()))
 	}
+
 	return srv, nil
 }

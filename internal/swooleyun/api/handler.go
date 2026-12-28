@@ -1,4 +1,4 @@
-// 本文件实现 ShouhuojiCtl 的全部 9 个业务控制接口：
+// 本文件实现 ShouhuojiCtl 的 9 个兼容控制接口，独立的 09CC 入口见 amap2.go：
 // start、stop、mode、modeSet、prescription、amap、check_upgrade、upgrade、sendMessage。
 // COMPAT: 行为与原 PHP ShouhuojiCtl.php 对齐，并修复了 start 先发包后写监控键的竞态、
 // check_upgrade 离线调用未定义 _return 的缺陷，以及同设备并发覆盖应答键的问题。
@@ -25,7 +25,6 @@ import (
 	"gateway-szld/internal/swooleyun/ota"
 	"gateway-szld/internal/swooleyun/protocol"
 	"gateway-szld/internal/swooleyun/store"
-	"gateway-szld/internal/swooleyun/udp"
 
 	"github.com/gin-gonic/gin"
 )
@@ -42,6 +41,7 @@ const (
 
 // HandlerConfig 控制同步等待时长、超时回调与并发上限。
 type HandlerConfig struct {
+	Geo2                Geo2Config    // 仅影响 09CC 采集，不参与旧定位和设备控制。
 	SyncWaitTimeout     time.Duration // mode/modeSet/prescription/amap 默认 5s
 	StopWaitTimeout     time.Duration // stop 默认 5s（配 0 可发包即返回）
 	CheckUpgradeTimeout time.Duration // check_upgrade 默认 20s
@@ -50,11 +50,17 @@ type HandlerConfig struct {
 	MaxStartWatchers    int           // 允许同时挂起的 start 超时兜底任务上限
 }
 
+// Sender 由现有 UDP 发送器实现，便于在本地用内存替身核对发包次序与内容。
+type Sender interface {
+	SendDevice(ip string, port int, command []byte) error
+	SendMessage(payload []byte) error
+}
+
 // Handler 承接全部设备控制与消息转发请求。
 type Handler struct {
 	cfg     HandlerConfig
 	store   *store.Store
-	sender  *udp.Sender
+	sender  Sender
 	httpCli *httpclient.Client
 	otaMgr  *ota.Manager
 	logger  *slog.Logger
@@ -76,7 +82,7 @@ type Handler struct {
 func NewHandler(
 	cfg HandlerConfig,
 	st *store.Store,
-	sender *udp.Sender,
+	sender Sender,
 	httpCli *httpclient.Client,
 	otaMgr *ota.Manager,
 	logger *slog.Logger,
@@ -219,6 +225,7 @@ func (h *Handler) Start(c *gin.Context) {
 		return
 	}
 	watcherStarted := false
+	// 发包前退出时收回尚未移交的兜底任务名额。
 	defer func() {
 		if !watcherStarted {
 			h.releaseStartWatcher()
@@ -660,6 +667,7 @@ func (h *Handler) CheckUpgrade(c *gin.Context) {
 		return
 	}
 
+	// 丢弃本次查询之前的升级应答。
 	ack := h.pollRedisReply(ctx, ackKey, h.cfg.CheckUpgradeTimeout, checkUpPollInterval, func(m map[string]any) bool {
 		return store.FlexInt64(m["ctime"]) >= sendTime
 	})

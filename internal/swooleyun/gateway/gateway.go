@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"time"
 
+	"gateway-szld/internal/geo2"
 	"gateway-szld/internal/swooleyun/api"
 	"gateway-szld/internal/swooleyun/httpclient"
 	"gateway-szld/internal/swooleyun/ota"
@@ -49,7 +51,25 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 		return err
 	}
 
+	// 新定位只允许交给中继。配置不完备或专用日志不可用时，保留旧业务继续服务。
+	if cfg.Geo2.Enabled && !sender.UseRelay() {
+		cfg.Geo2.Enabled = false
+		logger.Error("geo2.relay_required")
+	}
+	geoLog, err := cfg.openGeo2Log()
+	if err != nil {
+		cfg.Geo2.Enabled = false
+		logger.Error("geo2.log_unavailable")
+	}
+	cfg.Geo2.Logger = geoLog
+	// 启动失败和正常关停均在请求及后台任务结束后刷盘。
+	defer func() {
+		if err := geoLog.Close(); err != nil {
+			logger.Error("geo2.log_close_failed")
+		}
+	}()
 	handler := api.NewHandler(api.HandlerConfig{
+		Geo2:                cfg.Geo2,
 		SyncWaitTimeout:     cfg.SyncWaitTimeout,
 		StopWaitTimeout:     cfg.StopWaitTimeout,
 		CheckUpgradeTimeout: cfg.CheckUpgradeWait,
@@ -68,6 +88,7 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 	}
 
 	errCh := make(chan error, 1)
+	// 监听与主协程的关停流程并行，启动失败经 errCh 上报。
 	go func() {
 		startup := logger.With("http_addr", cfg.HTTPAddr)
 		if sender.UseRelay() {
@@ -88,6 +109,7 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 	case err := <-errCh:
 		closeCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
+
 		_ = handler.Close(closeCtx)
 		_ = otaMgr.Close(closeCtx)
 		return err
@@ -111,4 +133,15 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 
 	logger.Info("swooleyun.stopped", "error", shutdownErr)
 	return shutdownErr
+}
+
+// openGeo2Log 禁止把敏感报文退回标准错误或写进当前工作目录。
+func (cfg Config) openGeo2Log() (*geo2.Logger, error) {
+	if !cfg.Geo2.Enabled {
+		return nil, nil
+	}
+	if cfg.LogDir == "" {
+		return nil, errors.New("定位下发需要独立文件日志目录")
+	}
+	return geo2.NewLogger(filepath.Join(cfg.LogDir, "geo2"), cfg.LogRetentionDays)
 }

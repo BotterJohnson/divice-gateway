@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"gateway-szld/internal/geo2"
+
 	"gateway-szld/internal/redisclient"
 	"gateway-szld/internal/redisyun/metrics"
 
@@ -404,4 +406,9 @@ func (s *Store) GetDeviceStatus(ctx context.Context, macno string) (string, bool
 	}
 	slog.Default().DebugContext(ctx, "redis.get_status", "key", fullKey, "found", true, "status", val, "cost", time.Since(start))
 	return val, true, nil
+}
+
+// Geo2Store 复用主库连接，独立的定位键和操作时限由两端共享的存储层管理。
+func (s *Store) Geo2Store() *geo2.Store {
+	return s.main.Geo2Store()
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"gateway-szld/internal/geo2"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -107,4 +109,9 @@ func (r *RedisUtil) Eval(ctx context.Context, script string, keys []string, args
 // Close 释放 Redis 客户端的连接池。
 func (r *RedisUtil) Close() error {
 	return r.client.Close()
+}
+
+// Geo2Store 复用本服务已配置的 Redis 连接池，连接仍由 RedisUtil 统一关闭。
+func (r *RedisUtil) Geo2Store() *geo2.Store {
+	return geo2.NewStore(r.client)
 }

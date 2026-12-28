@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"gateway-szld/internal/geo2"
+
 	"gateway-szld/internal/redisclient"
 
 	"github.com/redis/go-redis/v9"
@@ -321,4 +323,16 @@ func flexString(v any) string {
 		}
 		return fmt.Sprint(v)
 	}
+}
+
+// Geo2Store 为下发端提供与收包端一致的心跳、请求登记和撤销操作。
+func (s *Store) Geo2Store() *geo2.Store {
+	return s.redis.Geo2Store()
+}
+
+// Geo2Upgrading 只读 OTA 分块下发状态，定位不能抢占或释放升级席位。
+func (s *Store) Geo2Upgrading(ctx context.Context, mac string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	return s.redis.Exists(ctx, mac+":upgrade")
 }

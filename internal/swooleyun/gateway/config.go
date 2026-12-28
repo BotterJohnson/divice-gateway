@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gateway-szld/internal/redisclient"
+	"gateway-szld/internal/swooleyun/api"
 	"gateway-szld/internal/swooleyun/httpclient"
 
 	"github.com/joho/godotenv"
@@ -43,6 +44,7 @@ const (
 
 // Config 汇总 swooleyun 服务所需的 HTTP、Redis、UDP、OTA、回调与日志配置。
 type Config struct {
+	Geo2               api.Geo2Config
 	HTTPAddr           string
 	Redis              redisclient.RedisConfig
 	RedisTimeout       time.Duration
@@ -80,6 +82,7 @@ func LoadConfig(envFile string) (Config, error) {
 		}
 	}
 
+	// 保留令牌和中继密钥的原始字节，环境变量优先于文件。
 	lookupRaw := func(keys ...string) (string, bool) {
 		for _, k := range keys {
 			if v, ok := os.LookupEnv(k); ok {
@@ -94,11 +97,13 @@ func LoadConfig(envFile string) (Config, error) {
 		return "", false
 	}
 
+	// 普通配置去掉两端空白。
 	lookup := func(keys ...string) (string, bool) {
 		v, ok := lookupRaw(keys...)
 		return strings.TrimSpace(v), ok
 	}
 
+	// 未配置或空字符串时保留服务默认值。
 	strVal := func(def string, keys ...string) string {
 		if v, ok := lookup(keys...); ok && v != "" {
 			return v
@@ -106,6 +111,7 @@ func LoadConfig(envFile string) (Config, error) {
 		return def
 	}
 
+	// 整数配置解析错误由调用方按配置项处理。
 	intVal := func(def int, keys ...string) (int, error) {
 		v, ok := lookup(keys...)
 		if !ok || v == "" {
@@ -207,7 +213,12 @@ func LoadConfig(envFile string) (Config, error) {
 		return Config{}, fmt.Errorf("无效的日志等级 %q: %w", logLevelStr, err)
 	}
 
+	commandToken, _ := lookupRaw("SZLD_GEO2_COMMAND_TOKEN")
 	cfg := Config{
+		Geo2: api.Geo2Config{
+			Enabled:      strVal("1", "SWOOLEYUN_GEO2_ENABLE") == "1",
+			CommandToken: commandToken,
+		},
 		HTTPAddr: strVal(defaultHTTPAddr, "SWOOLEYUN_HTTP_ADDR"),
 		Redis: redisclient.RedisConfig{
 			Addr:         net.JoinHostPort(redisHost, strconv.Itoa(redisPort)),
