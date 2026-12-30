@@ -1,6 +1,6 @@
 # Build a Linux release from the Go workspace. Only -Deploy switches the live services.
 param(
-    [string]$Target = 'root@47.107.102.243',
+    [string]$Target = 'root@192.168.11.163',
     [switch]$Deploy,
     [switch]$DebugLogs,
     [switch]$BuildOnly

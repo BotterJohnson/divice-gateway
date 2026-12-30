@@ -175,7 +175,7 @@ JSON 列表示写入 Redis 与回调表单时的形态；"协议位置"中的 `+
 | `09C6`（床垫） | 模式上报（床垫布局） | 无 | 同上 | `.../type/mode_matt`（`LaneCritical`） | 同上 |
 | `09C6`（智能床） | 模式上报（智能床布局） | 无 | 同上 | `.../type/mode_bed`（`LaneCritical`） | 同上 |
 | `09C8` | 高德定位应答 | 无 | 写 `<macno>:09C8`（DB 0，`{"ctime","data"}`） | 启用后与 `0902` 共用[有效位置回调](设备定位.md) | [handleAmap](../internal/redisyun/handler/handler.go) |
-| `09CB` | 处方频率表应答 | 无 | 写 `<macno>:09CB`（DB 0，`{"ctime","data"}`） | 无 | [handlePrescriptionReply](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L451-L466) |
+| `09CB` | 处方频率表应答 | 无 | 写 `<macno>:09CB`（DB 0，`{"ctime","data"}`），成功后向 `szld:prescription:ack:<db>` 发布大写机号（50ms 超时，失败不熔断，保留轮询兜底） | 无 | [handlePrescriptionReply](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L576-L594) |
 | `09CC` | [设备定位 2.0 采集应答](设备定位2.0协议.md) | 无 | 不刷新 `<macno>:COM` | 仅在定位 2.0 启用、报文通过严格校验且机号、来源端点和收包窗口均与下发任务匹配时，进入专用回调队列（`POST /api/device_location/collect`） | [handleGeo2](../internal/redisyun/handler/geo2.go) |
 | `088A` | 电源 / 时长上报应答 | 无 | 写 `<macno>:088A`（DB 0，`{"ctime","data"}`） | 无 | [handleDeviceResponse](file:///D:/go-project/gateway-szld/internal/redisyun/handler/handler.go#L470-L495) |
 | `0084` / `0004` | 设备上报当前服务器地址与端口 | 无 | 写 `<macno>:0084` 或 `<macno>:0004`（DB 0） | 无（仅 `device.server_info` INFO 日志） | 同上 |
@@ -426,7 +426,7 @@ DB 12 的设备状态键为 `REDISYUN_DEVICE_PREFIX`（默认 `gdnjzncdxt_`）+ 
 | `0x05` | 版本不支持 |
 | `0x06` | 频率超范围 |
 
-`prescription_no` 为单字节而非 2 字节，线上实测值包括 `65`、`137`、`170`、`246`、`250`；超过 `127` 时按无符号字节解读，不要用有符号 `int8` 转换。
+`prescription_no` 为单字节而非 2 字节，线上实测值包括 `65`、`137`、`170`、`246`、`250`；超过 `127` 时按无符号字节解读，不要用有符号 `int8` 转换。写入 `<macno>:09CB` 成功后，`redisyun` 会以 50ms 超时向频道 `szld:prescription:ack:<db>` 发布大写机号作为唤醒通知；通知失败不计入主库熔断，由 `swooleyun` 保留轮询兜底。
 
 ### 4.10 `088A` 电源 / 时长上报应答（[ParseDeviceResponse](file:///D:/go-project/gateway-szld/internal/redisyun/protocol/parser.go#L502-L529)）
 

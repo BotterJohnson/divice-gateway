@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"gateway-szld/internal/geo2"
@@ -28,6 +27,7 @@ const amap2Path = "/api/shouhuojictl/amap2"
 type Geo2Config struct {
 	Enabled      bool
 	CommandToken string
+	TokenDir     string
 	Logger       *geo2.Logger
 }
 
@@ -62,13 +62,14 @@ func amap2Success(id, result string) (int, amap2Response) {
 // Amap2 处理 09CC 采集下发：独立令牌鉴权、端点/升级检查、等待登记与中继发包。
 func (h *Handler) Amap2(c *gin.Context) {
 	cfg := h.cfg.Geo2
-	if !cfg.Enabled || strings.TrimSpace(cfg.CommandToken) == "" {
+	token := geo2.ReadToken(cfg.TokenDir, "command.token", cfg.CommandToken)
+	if !cfg.Enabled || token == "" {
 		c.JSON(http.StatusServiceUnavailable, amap2Response{Msg: "定位服务未启用"})
 		return
 	}
 	r := c.Request
 	tokens := r.Header.Values("X-Location-Command-Token")
-	if len(tokens) != 1 || subtle.ConstantTimeCompare([]byte(tokens[0]), []byte(cfg.CommandToken)) != 1 {
+	if len(tokens) != 1 || subtle.ConstantTimeCompare([]byte(tokens[0]), []byte(token)) != 1 {
 		c.JSON(http.StatusForbidden, amap2Response{Msg: "鉴权失败"})
 		return
 	}

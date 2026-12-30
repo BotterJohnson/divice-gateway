@@ -61,6 +61,10 @@ func Run(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 		cfg.Geo2.Enabled = false
 		logger.Error("geo2.log_unavailable")
 	}
+	if geoLog != nil {
+		geoLog.TokenDir = cfg.Geo2.TokenDir
+		geoLog.SetSecrets(cfg.Geo2.CommandToken)
+	}
 	cfg.Geo2.Logger = geoLog
 	// 启动失败和正常关停均在请求及后台任务结束后刷盘。
 	defer func() {

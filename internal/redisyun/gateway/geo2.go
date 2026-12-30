@@ -18,9 +18,11 @@ func startGeo2(cfg Config, st *store.Store, hc *handler.Config) (func(context.Co
 	if err != nil {
 		return nil, err
 	}
+	log.TokenDir = cfg.Geo2TokenDir
 	log.SetSecrets(cfg.Geo2Token, cfg.LocationToken, cfg.Geo2PayloadKey)
 	hc.Geo2Store = st.Geo2Store()
 	delivery := callback.NewGeo2(hc.Geo2Store, cfg.Geo2URL, cfg.Geo2Token, log)
+	delivery.TokenDir = cfg.Geo2TokenDir
 	hc.AcceptGeo2 = delivery.Accept
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

@@ -47,6 +47,7 @@ type Config struct {
 
 	DisableLegacyGeoCapture bool   // 只关闭 0902/09C8 新坐标采集，零值沿用旧行为。
 	Geo2URL                 string // 仅配置完整 collect 地址时启用 2.0。
+	Geo2TokenDir            string
 	Geo2Token               string // collect 独立令牌，不与旧 report 混用。
 	Geo2PayloadKey          string // 兼容旧配置，内存队列不使用密钥。
 	Geo2LogDir              string // 专用业务日志目录，默认使用 LogDir 下的 geo2。
@@ -340,6 +341,7 @@ func LoadConfig(envFile string) (Config, error) {
 
 		DisableLegacyGeoCapture: !capture,
 		Geo2URL:                 strings.TrimSpace(lookupSetting(values, "", "REDISYUN_GEO2_URL")),
+		Geo2TokenDir:            lookupSetting(values, "", "SZLD_GEO2_TOKEN_DIR"),
 		Geo2Token:               lookupSetting(values, "", "SZLD_GEO2_CALLBACK_TOKEN"),
 		Geo2PayloadKey:          lookupSetting(values, "", "REDISYUN_GEO2_PAYLOAD_KEY", "SZLD_GEO2_QUEUE_SECRET"),
 		Geo2LogDir:              strings.TrimSpace(lookupSetting(values, "", "SZLD_GEO2_LOG_DIR")),

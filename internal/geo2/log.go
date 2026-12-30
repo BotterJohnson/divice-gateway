@@ -1,6 +1,7 @@
 package geo2
 
 import (
+	"bytes"
 	"encoding/json"
 	"log/slog"
 	"strings"
@@ -11,6 +12,7 @@ import (
 )
 
 type Logger struct {
+	TokenDir string
 	writer   *logutil.DailyFileWriter
 	async    *logutil.AsyncWriter
 	replacer atomic.Pointer[strings.Replacer]
@@ -51,6 +53,13 @@ func (l *Logger) Write(event string, fields ...slog.Attr) {
 	line, err := json.Marshal(map[string]any{"time": time.Now(), "event": event, "fields": attrs})
 	if err != nil {
 		return
+	}
+	if l.TokenDir != "" {
+		for _, name := range []string{"command.token", "callback.token"} {
+			if value := readTokenFile(l.TokenDir, name, ""); value != "" {
+				line = bytes.ReplaceAll(line, []byte(value), []byte("[已排除凭证]"))
+			}
+		}
 	}
 	if r := l.replacer.Load(); r != nil {
 		line = []byte(r.Replace(string(line)))

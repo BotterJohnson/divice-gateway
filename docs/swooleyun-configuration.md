@@ -38,9 +38,9 @@ go run ./cmd/swooleyun
 
 `FIXME` 当前 UDP 中转协议没有转发确认。发送端写入成功只说明本机接受了数据报。若接收端未启动或密钥不匹配，设备仍可能收不到指令。部署时先确认 `redisyun` 已监听 `127.0.0.1:7519`，再用测试设备核对应答。
 
-生产对外仍只开放 UDP `7518`、TCP `8082`、TCP `9999` 和 UDP `19999`。PHP 的 HTTP 网关监听 `8082`，直连下发时每次创建 UDP 客户端，短暂绑定本地 `7518` 作为源端口，发送后关闭。Go 直连模式改为在启动时创建并复用长期绑定 `7518` 的 socket。Go `redisyun` 也用 `net.ListenUDP` 绑定 `7518` 收设备回包，因此两者在同一网络命名空间使用相同地址时会争用该端口。 [PHP ShouhuojiCtl::send](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:416) · [Go 直连绑定](../internal/swooleyun/udp/sender.go#L91) · [Go redisyun 设备监听](../internal/redisyun/udp/server.go#L147)
+生产对外仍只开放 UDP `7518`、TCP `8082`、TCP `9999` 和 UDP `19999`。PHP 的 HTTP 网关监听 `8082`，直连下发时每次创建 UDP 客户端，短暂绑定本地 `7518` 作为源端口，发送后关闭。Go 直连模式改为在启动时创建并复用长期绑定 `7518` 的 socket。Go `redisyun` 也用 `net.ListenUDP` 绑定 `7518` 收设备回包，因此两者在同一网络命名空间使用相同地址时会争用该端口。 [PHP ShouhuojiCtl::send](/D:/Botter/WorkProject/szld/swooleyun/swooleyun/src/App/Controller/Api/ShouhuojiCtl.php:416) · [Go 直连绑定](../internal/swooleyun/udp/sender.go#L91) · [Go redisyun 设备监听](../internal/redisyun/.../server.go#L147)
 
-同机部署独立的 Go 进程时，在 `redisyun` 和 `swooleyun` 两端都配置 `DEVICE_RELAY_HOST=127.0.0.1`、`DEVICE_RELAY_PORT=7519`，并在 `redisyun` 配置 `DEVICE_RELAY_BIND=127.0.0.1`。启动 `redisyun` 后再启动 `swooleyun`。下行从 `swooleyun` 进入本机 `127.0.0.1:7519`，由 `redisyun` 用原来的 `7518` socket 发往设备，设备回包仍由该 socket 接收。防火墙维持原来的四个对外端口。独立部署且直连源地址可供设备通信时，可留空 `DEVICE_RELAY_HOST`，由 `swooleyun` 直接绑定其部署环境中的 `7518`。 [Go redisyun 转发](../internal/redisyun/udp/relay.go#L51)
+同机部署独立的 Go 进程时，在 `redisyun` 和 `swooleyun` 两端都配置 `DEVICE_RELAY_HOST=127.0.0.1`、`DEVICE_RELAY_PORT=7519`，并在 `redisyun` 配置 `DEVICE_RELAY_BIND=127.0.0.1`。启动 `redisyun` 后再启动 `swooleyun`。下行从 `swooleyun` 进入本机 `127.0.0.1:7519`，由 `redisyun` 用原来的 `7518` socket 发往设备，设备回包仍由该 socket 接收。防火墙维持原来的四个对外端口。独立部署且直连源地址可供设备通信时，可留空 `DEVICE_RELAY_HOST`，由 `swooleyun` 直接绑定其部署环境中的 `7518`。 [Go redisyun 转发](../internal/redisyun/.../relay.go#L51)
 
 ## 定位 2.0 下发（默认开启）
 
@@ -49,6 +49,7 @@ go run ./cmd/swooleyun
 | 配置项 | 默认值 | 要求 |
 | --- | --- | --- |
 | `SWOOLEYUN_GEO2_ENABLE` | `1` | 未设置或留空时开启。设为 `0` 可关闭，其他非空非 `1` 的值也会关闭 |
+| `SZLD_GEO2_TOKEN_DIR` | 空 | 与 PHP 共用的私有口令目录。保留原环境口令，启用步骤见[内部通讯口令](设备定位2.0协议.md#内部通讯口令)。 |
 | `SZLD_GEO2_COMMAND_TOKEN` | 空 | 与 PHP 下发端一致，和回调令牌分开保管。留空时 `amap2` 返回 503，旧控制接口仍可用 |
 
 网关忽略旧机号和硬件版本名单。机号仍须为 16 位大写十六进制，保留前导零。下发只使用[收包服务](redisyun-configuration.md#定位-20-收包和回调)记录的有效心跳，要求地址类型为 `0x06`、收包不足 60 秒、目标为合法 IPv4 和 UDP 端口。旧 `:COM` 记录不能代替心跳。不支持 `09CC` 的老设备若未应答，按正常超时处理。
@@ -80,12 +81,21 @@ HTTP 200 且 `code=1` 时，`data.request_id` 对应原请求。`accepted` 表�
 - `/api/ShouhuojiCtl/start`（0x09C001 开启 + 15 秒无应答原子超时回调）
 - `/api/ShouhuojiCtl/stop`（0x09C101 停止，兼容 `:jump` 覆盖流水号）
 - `/api/ShouhuojiCtl/mode`、`/api/ShouhuojiCtl/modeSet`（0x09C6 模式设置，同设备串行防串包）
-- `/api/ShouhuojiCtl/prescription`（0x09CA 处方频率表 -> 0x09CB 应答）
+- `/api/ShouhuojiCtl/prescription`（0x09CA 处方频率表 -> 0x09CB 应答，见下方[处方下发](#处方下发09ca09cb)）
 - `/api/ShouhuojiCtl/amap`（0x09C8 高德定位查询）
 - `/api/ShouhuojiCtl/check_upgrade`（0x09C2 升级查询，最长 20 秒）
 - `/api/ShouhuojiCtl/upgrade`（0x09C3 异步分块 OTA 升级，512B 分块 + 0xFF 补齐 + 块内与整帧 CRC16）
 - `/api/ShouhuojiCtl/sendMessage` / `sendmessage`（校验终端 60 秒在线后经 UDP 19999 转发至 `message` 网关，透传 `trace_id`）
 - 健康检查：`/`、`/api/`、`/healthz`
+
+## 处方下发（09CA/09CB）
+
+`POST /api/ShouhuojiCtl/prescription` 下发 `0x09CA` 后，按以下策略等待 `0x09CB` 应答：
+
+- **共享订阅即时唤醒**：`redisyun` 写完 `<macno>:09CB` 后向 `szld:prescription:ack:<db>` 发布大写机号（50ms 超时，发布失败不计入主库熔断）；`swooleyun` 进程级复用一条订阅连接即时唤醒等待请求。通知丢失、订阅被拒、连接断开或对端仍为旧版 `redisyun` 时，自动降级为原有轮询（默认 100ms），到期前再补读一次。
+- **处方编号精确匹配**：从实际下发帧的数据域首字节（`frame[18]`，单字节无符号 `0..255`）提取期望 `prescription_no`，要求应答 `ctime >= sendTime` 且 `data.prescription_no` 与之完全一致，防止迟到包或旧包误确认。不能使用 HTTP 入参 `prescription_no`（兼容历史数据中载荷首字节与库表编号不一致的处方）。
+- **错相短重试**：默认按 `[280ms, 370ms, 600ms, 1000ms, 750ms]` 最多发送 5 次（发包时刻 `0 / 0.28s / 0.65s / 1.25s / 2.25s`，总计 3.0s，第 2/3/4/5 发相位相对首包偏移 `+280ms/+650ms/+250ms/+250ms`），避开设备 1 秒状态上报窗口。重试之间不删 `:09CB`、不更新 `sendTime`，并刷新设备 `:COM` 地址以适应 NAT 端口变更。若 `SyncWaitTimeout < 3s` 则按上限截断。
+- **发版与回滚顺序**：设备协议、HTTP JSON 响应、Redis 键与端口均不变，无新增配置或依赖。发布时先更新并重启 `redisyun`，再更新并重启 `swooleyun`；回滚时先恢复 `swooleyun`，再恢复 `redisyun`。
 
 ## 固件升级
 

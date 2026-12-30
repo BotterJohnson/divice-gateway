@@ -41,13 +41,14 @@ const (
 
 // HandlerConfig 控制同步等待时长、超时回调与并发上限。
 type HandlerConfig struct {
-	Geo2                Geo2Config    // 仅影响 09CC 采集，不参与旧定位和设备控制。
-	SyncWaitTimeout     time.Duration // mode/modeSet/prescription/amap 默认 5s
-	StopWaitTimeout     time.Duration // stop 默认 5s（配 0 可发包即返回）
-	CheckUpgradeTimeout time.Duration // check_upgrade 默认 20s
-	StartCallbackDelay  time.Duration // start 无应答超时回调延迟，默认 15s
-	PollInterval        time.Duration // 同步应答轮询间隔，默认 100ms
-	MaxStartWatchers    int           // 允许同时挂起的 start 超时兜底任务上限
+	Geo2                   Geo2Config      // 仅影响 09CC 采集，不参与旧定位和设备控制。
+	SyncWaitTimeout        time.Duration   // mode/modeSet/prescription/amap 默认 5s
+	StopWaitTimeout        time.Duration   // stop 默认 5s（配 0 可发包即返回）
+	CheckUpgradeTimeout    time.Duration   // check_upgrade 默认 20s
+	StartCallbackDelay     time.Duration   // start 无应答超时回调延迟，默认 15s
+	PollInterval           time.Duration   // 同步应答轮询间隔，默认 100ms
+	PrescriptionRetryWaits []time.Duration // 可选覆盖处方 09CA 错相重试等待档位（主要供测试注入短时长）
+	MaxStartWatchers       int             // 允许同时挂起的 start 超时兜底任务上限
 }
 
 // Sender 由现有 UDP 发送器实现，便于在本地用内存替身核对发包次序与内容。
@@ -68,6 +69,9 @@ type Handler struct {
 
 	// 固定分片锁：保证同 macno 的同步控制指令串行，零内存增长，防止覆盖共享应答键（如 :09C6）。
 	deviceLocks [deviceLockShards]sync.Mutex
+
+	// 处方 09CB 共享 Pub/Sub 唤醒中心（进程级复用 1 条订阅连接）。
+	presSub *prescriptionSub
 
 	// start 15 秒超时兜底任务的有界并发控制与生命周期管理。
 	watcherSem chan struct{}
@@ -109,6 +113,8 @@ func NewHandler(
 		logger = slog.Default()
 	}
 
+	apiLogger := logger.With("component", "api")
+	logs := logutil.NewLimiter(apiLogger)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Handler{
 		cfg:        cfg,
@@ -116,8 +122,9 @@ func NewHandler(
 		sender:     sender,
 		httpCli:    httpCli,
 		otaMgr:     otaMgr,
-		logs:       logutil.NewLimiter(logger.With("component", "api")),
-		logger:     logger.With("component", "api"),
+		logs:       logs,
+		logger:     apiLogger,
+		presSub:    newPrescriptionSub(st, ctx, logs),
 		watcherSem: make(chan struct{}, cfg.MaxStartWatchers),
 		baseCtx:    ctx,
 		baseCancel: cancel,
@@ -131,9 +138,15 @@ func (h *Handler) Close(ctx context.Context) error {
 	h.closeMu.Unlock()
 
 	h.baseCancel()
+	if h.presSub != nil {
+		h.presSub.startClose()
+	}
 	done := make(chan struct{})
 	go func() {
 		h.wg.Wait()
+		if h.presSub != nil {
+			h.presSub.wait()
+		}
 		close(done)
 	}()
 	select {
@@ -522,9 +535,29 @@ func (h *Handler) Prescription(c *gin.Context) {
 		writeJSON(c, 0, "", "参数错误")
 		return
 	}
+	expectedNo, ok := expectedPrescriptionNo(frame)
+	if !ok {
+		writeJSON(c, 0, "", "参数错误")
+		return
+	}
 
 	unlock := h.lockDevice(macno)
 	defer unlock()
+
+	if ctx.Err() != nil {
+		h.logger.InfoContext(ctx, "ack.canceled",
+			"macno", macno,
+			"command", "09CB",
+			"prescription_no", expectedNo,
+			"attempts", 0,
+			"wait_cost", time.Duration(0),
+			"redis_errors", 0,
+			"invalid_replies", 0,
+			"mismatched_replies", 0,
+		)
+		writeJSON(c, 1, "", "发送成功")
+		return
+	}
 
 	info, found, err := h.store.GetDeviceInfo(ctx, macno)
 	if err != nil || !found {
@@ -539,21 +572,11 @@ func (h *Handler) Prescription(c *gin.Context) {
 		return
 	}
 
-	ackKey := macno + ":09CB"
-	if err := h.store.Delete(ctx, ackKey); err != nil {
-		h.logs.LimitedContext(ctx, slog.LevelError, "ack.clear_failed", "macno", macno, "ack_key", ackKey, "error", err)
-	}
-	sendTime := time.Now().Unix()
-
-	if err := h.sender.SendDevice(info.IP, info.Port, frame); err != nil {
-		h.logs.LimitedContext(ctx, slog.LevelError, "prescription.send_failed", "macno", macno, "error", err)
+	ack, sent := h.waitPrescriptionReply(ctx, macno, info, frame, expectedNo)
+	if !sent {
 		writeJSON(c, 0, "", "发送失败")
 		return
 	}
-
-	ack := h.pollRedisReply(ctx, ackKey, h.cfg.SyncWaitTimeout, h.cfg.PollInterval, func(m map[string]any) bool {
-		return store.FlexInt64(m["ctime"]) >= sendTime
-	})
 	if ack != nil {
 		writeJSON(c, 1, ack, "发送成功")
 		return

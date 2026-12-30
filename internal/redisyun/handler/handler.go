@@ -583,6 +583,8 @@ func (h *Handler) handlePrescriptionReply(ctx context.Context, data []byte, hdr 
 	if err := h.store.SetJSON(ctx, macno+":09CB", map[string]any{"ctime": h.nowFn().Unix(), "data": payload}); err != nil {
 		h.metrics.RedisErrors.Add(1)
 		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.set_09CB_failed", "macno", macno, "error", err)
+	} else if err := h.store.PublishPrescriptionReply(ctx, macno); err != nil {
+		h.logs.LimitedContext(ctx, slog.LevelWarn, "redis.publish_09CB_failed", "macno", macno, "error", err)
 	}
 	h.logger.InfoContext(ctx, "device.prescription_reply",
 		"macno", macno,

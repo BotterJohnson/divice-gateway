@@ -217,6 +217,7 @@ func LoadConfig(envFile string) (Config, error) {
 		Geo2: api.Geo2Config{
 			Enabled:      strVal("1", "SWOOLEYUN_GEO2_ENABLE") == "1",
 			CommandToken: commandToken,
+			TokenDir:     strVal("", "SZLD_GEO2_TOKEN_DIR"),
 		},
 		HTTPAddr: strVal(defaultHTTPAddr, "SWOOLEYUN_HTTP_ADDR"),
 		Redis: redisclient.RedisConfig{

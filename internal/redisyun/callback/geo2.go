@@ -22,6 +22,7 @@ import (
 var geo2Mac = regexp.MustCompile("^[0-9A-F]{16}$")
 
 type Geo2 struct {
+	TokenDir         string
 	store            *geo2.Store
 	targetURL, token string
 	log              *geo2.Logger
@@ -48,7 +49,7 @@ func NewGeo2(st *geo2.Store, url, token string, log *geo2.Logger) *Geo2 {
 	client := &http.Client{Timeout: 3 * time.Second,
 		// 跨地址重定向不能转发业务凭证。
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Geo2{st, url, token, log, client, make(chan geo2Job, 2048)}
+	return &Geo2{store: st, targetURL: url, token: token, log: log, client: client, jobs: make(chan geo2Job, 2048)}
 }
 
 // Accept 校验应答并认领等待记录，队列满时不阻塞 UDP。
@@ -142,7 +143,11 @@ func (g *Geo2) post(ctx context.Context, j geo2Job) (int, bool) {
 		return 0, false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Location-Token", g.token)
+	token := geo2.ReadToken(g.TokenDir, "callback.token", g.token)
+	if token == "" {
+		return 0, false
+	}
+	req.Header.Set("X-Location-Token", token)
 	req.Header.Set("X-Gateway-Event-Id", j.event)
 	req.Header.Set("X-Trace-Id", j.id)
 	resp, err := g.client.Do(req)

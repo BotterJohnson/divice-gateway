@@ -86,6 +86,7 @@ go run ./cmd/redisyun
 | 配置项 | 程序默认值 | 用途 |
 | --- | --- | --- |
 | `REDISYUN_GEO2_URL` | 空 | 留空关闭快照、心跳时间扩展和 09CC 回调。填写本站完整 `/api/device_location/collect` 地址后启用。仅允许 HTTPS 或本机回环 HTTP，禁止附加查询参数、片段和用户信息。 |
+| `SZLD_GEO2_TOKEN_DIR` | 空 | 与 PHP 共用的私有口令目录。保留原环境口令，启用步骤见[内部通讯口令](设备定位2.0协议.md#内部通讯口令)。 |
 | `SZLD_GEO2_CALLBACK_TOKEN` | 空 | 启用时必填，至少 32 字节，不得有控制字符或首尾空白。与 PHP collect 一致，独立于旧令牌和下发令牌。 |
 | `REDISYUN_GEO2_PAYLOAD_KEY` | 空 | 仅兼容读取旧配置，当前内存队列不使用此密钥。旧 `.env.example` 中的必填提示已过时。 |
 | `SZLD_GEO2_LOG_DIR` | `REDISYUN_LOG_DIR/geo2` | 北京时间按天写入私有业务目录，沿用 `REDISYUN_LOG_RETENTION_DAYS`。普通日志目录为空时须显式指定专用目录。 |

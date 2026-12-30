@@ -369,7 +369,7 @@ func (d *deviceSim) handle(frame deviceFrame) {
 		d.writeJSON(frame.MacNo+":09CB", map[string]any{
 			"ctime": now,
 			"data": map[string]any{
-				"macno": frame.MacNo, "result": 1, "prescription_no": "P2026",
+				"macno": frame.MacNo, "result": 1, "prescription_no": int(frame.Payload[0]),
 			},
 		})
 	case cmdCheckUpgrade:
@@ -1573,7 +1573,7 @@ func TestSyncCommandAcks(t *testing.T) {
 		t.Fatalf("prescription 响应异常: code=%d msg=%q", code, resp.Msg)
 	}
 	inner = resp.innerData(t)
-	if asInt(t, inner["result"]) != 1 || inner["prescription_no"] != "P2026" || inner["macno"] != testMacNo {
+	if asInt(t, inner["result"]) != 1 || asInt(t, inner["prescription_no"]) != 0xAA || inner["macno"] != testMacNo {
 		t.Fatalf("prescription 未完整回填 data.data: %s", resp.Data)
 	}
 	if env.mr.Exists(testMacNo + ":09CB") {
